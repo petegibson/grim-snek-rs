@@ -1,0 +1,28 @@
+[package]
+name = "da2-firmware"
+description = "Open firmware for the Razer DeathAdder V2 (LPC51U68)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+build = "build.rs"
+
+[[bin]]
+name = "da2-firmware"
+test = false
+bench = false
+
+# The firmware only exists for the MCU. On the host the binary is an empty
+# stub so that `cargo test` / `cargo build` at the workspace root still work.
+[target.'cfg(target_os = "none")'.dependencies]
+cortex-m = { version = "0.7.7", features = ["critical-section-single-core"] }
+cortex-m-rt = "0.7.5"
+lpc51u68-pac = { path = "../lpc51u68-pac", features = ["rt", "critical-section"] }
+lpc51u68-hal = { path = "../lpc51u68-hal" }
+da2-logic = { path = "../da2-logic" }
+grim-boot = { path = "../grim-boot" }
+embedded-hal = "1.0.0"
+usb-device = "0.3.2"
+usbd-hid = "0.10.0"
+defmt = "1.0.1"
+defmt-rtt = "1.0.0"

@@ -1,0 +1,10 @@
+[target.thumbv6m-none-eabi]
+# Link scripts are passed by each binary's build.rs (bootloader/, firmware/).
+
+[alias]
+# Build the firmware ELF.
+fw = "build --release --target thumbv6m-none-eabi -p da2-firmware"
+# Build helper: dist | bin | pack | check (see xtask/src/main.rs).
+xtask = "run -q -p xtask --"
+# Host-side unit tests.
+test-host = "test -p da2-logic -p grim-boot -p xtask"

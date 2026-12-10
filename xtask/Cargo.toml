@@ -1,0 +1,11 @@
+[package]
+name = "xtask"
+description = "Host-side build helper: bootloader image (checksum + CRP check) and DFU app packages"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+da2-logic = { path = "../da2-logic" }
+grim-boot = { path = "../grim-boot" }

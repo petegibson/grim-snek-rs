@@ -1,0 +1,101 @@
+# Boot, backup, flashing and recovery
+
+## Flash layout
+
+| Range | Contents | Written by |
+|---|---|---|
+| `0x00000–0x07FFF` | Grim Snek bootloader (sector 0) | ROM USB ISP (`just install-bootloader`) |
+| `0x08000–0x080FF` | app header: `GRIMAPP1`, length, CRC-32 | DFU |
+| `0x08100–0x3DEFF` | application (vector table first) | DFU |
+| `0x3DF00–0x3DFFF` | sensor power-up script (`sensor.md`) | the app, on request (`just sensor-init`) |
+| `0x3E000–0x3FFFF` | settings ring, 32 × 256 B (`host-protocol.md`) | the app |
+
+The constants live in `grim-boot/src/lib.rs`, shared by the bootloader, the
+firmware and `xtask`. DFU erases whole 32 KiB sectors as it writes, so a DFU
+download stops at the end of the application; the last sector's pages are
+only ever erased page by page by the app (ROM IAP).
+
+## Boot sequence
+
+The LPC51U68 ROM checks two straps at reset (UM11071 §3, Table 2):
+
+| ISP0 (P0_31, pin 9) | ISP1 (P0_4, pin 27) | VBUS (P1_6) | Mode |
+|---|---|---|---|
+| 1 | x | x | boot flash (normal) |
+| 0 | 0 | x | I2C/SPI ISP |
+| 0 | 1 | 0 | USART ISP |
+| 0 | 1 | 1 | **USB mass storage** |
+
+ISP0/ISP1 have internal pull-ups, so normally the ROM boots the bootloader,
+which checks the buttons held at plug-in:
+
+| Held at plug-in | Result |
+|---|---|
+| nothing | start the app if its header and CRC are valid, else Grim Snek DFU |
+| wheel click | **Grim Snek DFU** (`1209:0001`, "Grim Snek DFU") |
+| wheel click + one of profile / DPI up / DPI down | **ROM USB mass storage** (drive "CRP DISABLD") |
+
+The running firmware also offers a DFU runtime interface, so `dfu-util`
+switches it into the bootloader without any buttons (`just flash-app`).
+
+## Before installing: back up the stock firmware
+
+The stock firmware is the only way back, and your own sensor power-up script
+comes out of it. Get the mouse into ROM USB mass storage: unplug it, hold
+**P0_31 (LQFP48 pin 9) to GND** (case open, fine wire to a GND pad), plug in
+USB, release once the drive appears. Then:
+
+```sh
+lsblk -o NAME,TRAN,FSTYPE,LABEL     # find the "CRP DISABLD" drive, e.g. /dev/sdX
+just backup /dev/sdX
+```
+
+This mounts the drive read-only and copies `firmware.bin` (the whole flash)
+to `backup/<time>/` with its sha256, then extracts `sensor_init.bin` next to
+it. `backup/` is gitignored: **never commit or share it**, but do keep a copy
+outside the repo.
+
+`just install-bootloader` takes the same backup first, so the separate step is
+only needed if you want the backup without installing.
+
+## Installing
+
+```sh
+just install-bootloader /dev/sdX    # mouse in ROM USB mass storage, as above
+# unplug, plug in holding the wheel click -> Grim Snek DFU
+just flash-app                      # builds and downloads the firmware
+just sensor-init                    # stores backup/<newest>/sensor_init.bin
+just ctl info
+```
+
+The ROM drive accepts a new image as "delete `firmware.bin`, then copy the new
+file"; the recipe checks the drive label first and refuses anything else.
+
+From then on `just flash-app` updates the firmware over USB; the sensor script
+and settings stay in place.
+
+## Image checks
+
+- Bootloader image: the ROM requires vector words 0–7 to sum to 0; `xtask`
+  patches word 7. The word at `0x2FC` is the CRP word: the bootloader's
+  `memory.x` reserves it as `0xFFFFFFFF` and `xtask` refuses to write an image
+  where it holds anything else (CRP1–3 or NO_ISP would lock out SWD and/or ISP).
+- App package (`xtask pack`): a 256-byte header page (`GRIMAPP1`, length,
+  CRC-32 of the app) followed by the app linked at `0x8100`. The bootloader
+  starts the app only if the header, CRC and initial vectors check out.
+
+## Recovery
+
+- Bad firmware: plug in holding the wheel click and `just flash-app` a good one.
+  The bootloader checks the buttons before anything that can fail, and resets
+  instead of hanging on a fault.
+- Bad bootloader: hold P0_31 to GND at plug-in for the ROM drive (the ROM checks
+  it on every reset, and Grim Snek never sets CRP), then install again. A blank
+  or invalid image also falls into the ROM's USB ISP.
+- Back to stock: in ROM USB mass storage, delete `firmware.bin` and copy your
+  backup's `firmware.bin` onto the drive. [untested: the drive's file is
+  260 KiB, more than the 256 KiB of flash; check how the ROM handles writing
+  it back before relying on this.]
+- SWD (P0_16 SWCLK / P0_17 SWDIO, left as SWD by the firmware) is an
+  alternative for all of these if the 2×5 header is wired for it
+  (`open-questions.md` #4).

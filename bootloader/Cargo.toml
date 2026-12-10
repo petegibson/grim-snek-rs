@@ -1,0 +1,23 @@
+[package]
+name = "grim-snek-bootloader"
+description = "USB DFU bootloader for Grim Snek (LPC51U68, flash sector 0)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "grim-snek-bootloader"
+test = false
+bench = false
+
+# MCU only: build with `-p grim-snek-bootloader --target thumbv6m-none-eabi`
+# (`just build-bootloader`).
+[dependencies]
+cortex-m = { version = "0.7.7", features = ["critical-section-single-core"] }
+cortex-m-rt = "0.7.5"
+grim-boot = { path = "../grim-boot" }
+lpc51u68-hal = { path = "../lpc51u68-hal" }
+lpc51u68-pac = { path = "../lpc51u68-pac", features = ["rt", "critical-section"] }
+usb-device = { version = "0.3.3", features = ["control-buffer-256"] }
+usbd-dfu = "=0.4.0"

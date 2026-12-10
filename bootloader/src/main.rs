@@ -1,0 +1,128 @@
+#![no_std]
+#![no_main]
+
+mod flash;
+
+use core::{cell::Cell, panic::PanicInfo};
+use cortex_m_rt::entry;
+use lpc51u68_hal::{clocks, gpio, iocon, pac, syscon, timer, usb};
+use usb_device::device::{StringDescriptors, UsbDeviceBuilder, UsbVidPid};
+use usbd_dfu::DFUClass;
+
+use flash::ApplicationFlash;
+use grim_boot::{boot_request, VECTOR_START};
+
+const WHEEL_CLICK: u8 = 8;
+// The board spec identifies these three GPIOs as profile and DPI buttons.
+// Accept any one until the underside profile switch is traced.
+const PROFILE_AND_DPI: [u8; 3] = [7, 18, 19];
+const IAP_THUMB_ENTRY: usize = 0x0300_0205;
+const REINVOKE_ISP: u32 = 57;
+const USB_ISP: u32 = 2;
+// Keep polling through the advertised manifestation timeout so the host
+// can read the final status before USB disconnects.
+const MANIFESTATION_RESTART_DELAY_US: u32 = 250_000;
+
+#[entry]
+fn main() -> ! {
+    let peripherals = pac::Peripherals::take().unwrap();
+    let software_dfu = boot_request::take(peripherals.syscon.sysrststat().read().sysrst().bit());
+
+    // Match the runtime's LPC51U68 USB clock and VBUS setup.
+    syscon::enable_clock(syscon::Periph::Iocon);
+    iocon::configure(
+        1,
+        6,
+        iocon::func(7) | iocon::NO_PULL | iocon::DIGITAL | iocon::FILTER_OFF,
+    );
+    let held = startup_buttons();
+    let wheel = 1 << WHEEL_CLICK;
+    let profile_or_dpi = PROFILE_AND_DPI
+        .into_iter()
+        .fold(0, |mask, pin| mask | (1 << pin));
+    if held & wheel != 0 && (held & profile_or_dpi).count_ones() == 1 {
+        iap([REINVOKE_ISP, USB_ISP, 0, 0, 0]);
+    } else if !software_dfu && held & wheel == 0 && flash::valid_app() {
+        boot_app();
+    }
+    clocks::init_fro_96mhz();
+    timer::start(peripherals.ctimer0, clocks::MAIN_CLOCK_HZ);
+    clocks::enable_usb_clock();
+
+    let bus = usb::UsbBus::new(peripherals.usb0);
+    let restart_requested_at = Cell::new(None);
+    let mut dfu = DFUClass::new(&bus, ApplicationFlash::new(&restart_requested_at));
+    let mut device = UsbDeviceBuilder::new(&bus, UsbVidPid(0x1209, 0x0001))
+        .strings(&[StringDescriptors::default().product("Grim Snek DFU")])
+        .unwrap()
+        .build();
+
+    loop {
+        device.poll(&mut [&mut dfu]);
+        if restart_requested_at.get().is_some_and(|start| {
+            timer::now_us().wrapping_sub(start) >= MANIFESTATION_RESTART_DELAY_US
+        }) {
+            cortex_m::peripheral::SCB::sys_reset();
+        }
+    }
+}
+
+fn startup_buttons() -> u32 {
+    syscon::enable_clock(syscon::Periph::Gpio0);
+    for pin in [
+        WHEEL_CLICK,
+        PROFILE_AND_DPI[0],
+        PROFILE_AND_DPI[1],
+        PROFILE_AND_DPI[2],
+    ] {
+        iocon::configure(0, pin, iocon::GPIO_IN_PULLUP);
+        // SAFETY: this is the only owner of each pad during startup.
+        let _ = unsafe { gpio::Pin::new(0, pin) }.into_input();
+    }
+
+    let pressed = !gpio::read_port(0);
+    // Check again after roughly 10 ms at the 12 MHz reset clock.
+    cortex_m::asm::delay(120_000);
+    pressed & !gpio::read_port(0)
+}
+
+fn boot_app() -> ! {
+    // SAFETY: the app image was validated. No SysTick or peripheral
+    // interrupts were enabled, and the USB controller is still at reset.
+    unsafe {
+        (*cortex_m::peripheral::SCB::PTR)
+            .vtor
+            .write(VECTOR_START);
+        cortex_m::asm::dsb();
+        cortex_m::asm::isb();
+        cortex_m::asm::bootload(VECTOR_START as *const u32);
+    }
+}
+
+fn iap(mut command: [u32; 5]) -> bool {
+    let mut result = [0u32; 5];
+    // SAFETY: UM11071 §4.6 defines this Thumb entry and the two RAM buffers.
+    // The caller runs from the polling loop or early startup, outside any IRQ.
+    unsafe {
+        let entry: unsafe extern "C" fn(*mut u32, *mut u32) = core::mem::transmute(IAP_THUMB_ENTRY);
+        entry(command.as_mut_ptr(), result.as_mut_ptr());
+    }
+    result[0] == 0
+}
+
+#[panic_handler]
+fn panic(_: &PanicInfo) -> ! {
+    // Reset rather than halt: without a debugger attached, a BKPT escalates to
+    // HardFault and the mouse would hang off the bus with no way back except
+    // grounding ISP0 inside the case. After a reset, the start-up button check
+    // runs again before anything that can panic, so the wheel-click recovery
+    // chords (ROM ISP / Grim Snek DFU) stay usable even in a reset loop.
+    cortex_m::peripheral::SCB::sys_reset()
+}
+
+// cortex-m-rt's default HardFault handler spins forever; reset instead for the
+// same reason as the panic handler above.
+#[cortex_m_rt::exception]
+unsafe fn HardFault(_frame: &cortex_m_rt::ExceptionFrame) -> ! {
+    cortex_m::peripheral::SCB::sys_reset()
+}

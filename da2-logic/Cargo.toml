@@ -1,0 +1,10 @@
+[package]
+name = "da2-logic"
+description = "Hardware-independent mouse logic for the DeathAdder V2 firmware (host-testable, no_std)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+embedded-hal = "1.0.0"

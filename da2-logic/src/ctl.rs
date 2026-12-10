@@ -1,0 +1,521 @@
+//! Host control protocol: vendor-defined HID feature reports on a separate
+//! HID interface (`docs/host-protocol.md`).
+//!
+//! Every report starts with its report ID. GET_REPORT reads, SET_REPORT
+//! writes. A rejected SET (bad length or invalid values) changes nothing.
+//!
+//! | ID          | Len | Dir     | Contents |
+//! |-------------|-----|---------|----------|
+//! | 0x01 info   | 7   | get     | protocol version, profiles, max stages, LEDs, firmware version (3) |
+//! | 0x02 state  | 3   | get/set | active profile, its DPI stage, macro state (get only) |
+//! | 0x03 cmd    | 1   | set     | 1 = save now, 2 = reload saved, 3 = restore defaults |
+//! | 0x10..=0x12 | 24  | get/set | profile 0..=2 (`settings::Profile::encode`) |
+//! | 0x20 led    | 15  | get/set | mode, effect, period (u16), timeout s, brightness, 3 × RGB |
+//! | 0x30 wheel  | 50  | get     | drains up to 8 wheel encoder events (`crate::wheel_log`) |
+//! | 0x31 wheel config | 4 | get/set | transitions per detent, detents per turn, rest state, invert (`crate::detent::WheelConfig`) |
+//! | 0x40 sensor init | 36 | get/set | upload / erase the sensor power-up script (`crate::sensor_page`); get = status |
+
+use crate::detent::{WheelConfig, CONFIG_LEN as WHEEL_CONFIG_LEN};
+use crate::dpi::Rgb;
+use crate::lighting::{Effect, HostLed, NUM_ZONES};
+use crate::macro_rec::State as MacroState;
+use crate::sensor_page::{MAX_BYTES as SENSOR_MAX_BYTES, MAX_PAIRS as SENSOR_MAX_PAIRS};
+use crate::settings::{crc32, Profile, Settings, MAX_STAGES, NUM_PROFILES, PROFILE_LEN};
+use crate::wheel_log::{self, WheelLog};
+
+/// 2: added the wheel configuration report. 3: added the sensor init report.
+pub const PROTOCOL_VERSION: u8 = 3;
+/// Largest report including its ID byte.
+pub const MAX_REPORT: usize = 1 + wheel_log::REPORT_LEN;
+
+pub mod id {
+    pub const INFO: u8 = 0x01;
+    pub const STATE: u8 = 0x02;
+    pub const COMMAND: u8 = 0x03;
+    pub const PROFILE: u8 = 0x10;
+    pub const LED: u8 = 0x20;
+    pub const WHEEL_LOG: u8 = 0x30;
+    pub const WHEEL_CONFIG: u8 = 0x31;
+    pub const SENSOR_INIT: u8 = 0x40;
+}
+
+const INFO_LEN: usize = 7;
+const STATE_LEN: usize = 3;
+const SENSOR_INIT_LEN: usize = 36;
+/// Script bytes per sensor init upload chunk.
+pub const SENSOR_CHUNK: usize = 32;
+const COMMAND_LEN: usize = 1;
+const LED_LEN: usize = 15;
+
+/// Report descriptor: vendor page 0xFF00, feature reports only.
+#[rustfmt::skip]
+pub const REPORT_DESCRIPTOR: &[u8] = &[
+    0x06, 0x00, 0xFF,       // Usage Page (Vendor 0xFF00)
+    0x09, 0x01,             // Usage (1)
+    0xA1, 0x01,             // Collection (Application)
+    0x15, 0x00,             //   Logical Minimum (0)
+    0x26, 0xFF, 0x00,       //   Logical Maximum (255)
+    0x75, 0x08,             //   Report Size (8)
+    0x85, id::INFO, 0x95, INFO_LEN as u8, 0x09, 0x01, 0xB1, 0x02,
+    0x85, id::STATE, 0x95, STATE_LEN as u8, 0x09, 0x02, 0xB1, 0x02,
+    0x85, id::COMMAND, 0x95, COMMAND_LEN as u8, 0x09, 0x03, 0xB1, 0x02,
+    0x85, id::PROFILE, 0x95, PROFILE_LEN as u8, 0x09, 0x10, 0xB1, 0x02,
+    0x85, id::PROFILE + 1, 0x95, PROFILE_LEN as u8, 0x09, 0x11, 0xB1, 0x02,
+    0x85, id::PROFILE + 2, 0x95, PROFILE_LEN as u8, 0x09, 0x12, 0xB1, 0x02,
+    0x85, id::LED, 0x95, LED_LEN as u8, 0x09, 0x20, 0xB1, 0x02,
+    0x85, id::WHEEL_LOG, 0x95, wheel_log::REPORT_LEN as u8, 0x09, 0x30, 0xB1, 0x02,
+    0x85, id::WHEEL_CONFIG, 0x95, WHEEL_CONFIG_LEN as u8, 0x09, 0x31, 0xB1, 0x02,
+    0x85, id::SENSOR_INIT, 0x95, SENSOR_INIT_LEN as u8, 0x09, 0x40, 0xB1, 0x02,
+    0xC0,                   // End Collection
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Command {
+    Save = 1,
+    Reload = 2,
+    Defaults = 3,
+}
+
+/// Work for the main loop resulting from host writes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Pending {
+    /// Settings changed: apply CPI and schedule a save.
+    pub settings_changed: bool,
+    /// The active profile changed (flash its colour, stop the macro).
+    pub profile_changed: bool,
+    /// `Some(x)`: the host set (`Some`) or released (`None`) the LEDs.
+    pub led: Option<Option<HostLed>>,
+    pub command: Option<Command>,
+    pub sensor_init: Option<SensorInitOp>,
+}
+
+/// Sensor init page changes requested by the host. The main loop writes
+/// the page and restarts, so the sensor powers up with the new script.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SensorInitOp {
+    /// Store the first `n` pairs of the upload buffer ([`Ctl::sensor_upload`]).
+    Write(u8),
+    Erase,
+}
+
+/// Sensor init state for GET report 0x40, kept up to date by the main loop.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SensorInitStatus {
+    /// The stored script: pair count and CRC-32 of its bytes.
+    pub stored: Option<(u8, u32)>,
+    /// The sensor powered up successfully with it at boot.
+    pub running: bool,
+}
+
+pub struct Ctl {
+    /// The live settings. The main loop changes them too (buttons).
+    pub settings: Settings,
+    /// Snapshots for GET, updated by the main loop.
+    pub macro_state: MacroState,
+    pub host_led: Option<HostLed>,
+    /// Wheel encoder diagnostics, filled by the main loop.
+    pub wheel_log: WheelLog,
+    pub sensor_init: SensorInitStatus,
+    sensor_buf: [u8; SENSOR_MAX_BYTES],
+    pending: Pending,
+    version: [u8; 3],
+}
+
+fn macro_code(s: MacroState) -> u8 {
+    match s {
+        MacroState::Empty => 0,
+        MacroState::Recording => 1,
+        MacroState::Playing => 2,
+        MacroState::Paused => 3,
+    }
+}
+
+impl Ctl {
+    pub fn new(settings: Settings, version: [u8; 3]) -> Self {
+        Self {
+            settings,
+            macro_state: MacroState::Empty,
+            host_led: None,
+            wheel_log: WheelLog::new(),
+            sensor_init: SensorInitStatus::default(),
+            sensor_buf: [0; SENSOR_MAX_BYTES],
+            pending: Pending::default(),
+            version,
+        }
+    }
+
+    /// The first `pairs` pairs uploaded through report 0x40.
+    pub fn sensor_upload(&self, pairs: u8) -> &[u8] {
+        &self.sensor_buf[..(2 * pairs as usize).min(SENSOR_MAX_BYTES)]
+    }
+
+    /// Takes the work queued by host writes since the last call.
+    pub fn take_pending(&mut self) -> Pending {
+        core::mem::take(&mut self.pending)
+    }
+
+    /// Fills `out` with report `rid` (ID byte first); returns its length.
+    /// Reading the wheel log consumes the events it returns.
+    pub fn get_report(&mut self, rid: u8, out: &mut [u8; MAX_REPORT]) -> Option<usize> {
+        out[0] = rid;
+        let body = &mut out[1..];
+        let len = match rid {
+            id::INFO => {
+                body[..INFO_LEN].copy_from_slice(&[
+                    PROTOCOL_VERSION,
+                    NUM_PROFILES as u8,
+                    MAX_STAGES as u8,
+                    NUM_ZONES as u8,
+                    self.version[0],
+                    self.version[1],
+                    self.version[2],
+                ]);
+                INFO_LEN
+            }
+            id::STATE => {
+                let s = &self.settings;
+                body[..STATE_LEN].copy_from_slice(&[
+                    s.active,
+                    s.profile().stage,
+                    macro_code(self.macro_state),
+                ]);
+                STATE_LEN
+            }
+            id::COMMAND => {
+                body[0] = 0;
+                COMMAND_LEN
+            }
+            r if (id::PROFILE..id::PROFILE + NUM_PROFILES as u8).contains(&r) => {
+                let p = &self.settings.profiles[(r - id::PROFILE) as usize];
+                body[..PROFILE_LEN].copy_from_slice(&p.encode());
+                PROFILE_LEN
+            }
+            id::LED => {
+                body[..LED_LEN].copy_from_slice(&encode_led(self.host_led));
+                LED_LEN
+            }
+            id::WHEEL_LOG => {
+                let mut r = [0u8; wheel_log::REPORT_LEN];
+                self.wheel_log.drain_report(&mut r);
+                body[..wheel_log::REPORT_LEN].copy_from_slice(&r);
+                wheel_log::REPORT_LEN
+            }
+            id::WHEEL_CONFIG => {
+                body[..WHEEL_CONFIG_LEN].copy_from_slice(&self.settings.wheel.encode());
+                WHEEL_CONFIG_LEN
+            }
+            id::SENSOR_INIT => {
+                let s = self.sensor_init;
+                let (pairs, crc) = s.stored.unwrap_or((0, 0));
+                body[..SENSOR_INIT_LEN].fill(0);
+                body[0] = s.stored.is_some() as u8;
+                body[1] = pairs;
+                body[2..6].copy_from_slice(&crc.to_le_bytes());
+                body[6] = s.running as u8;
+                SENSOR_INIT_LEN
+            }
+            _ => return None,
+        };
+        Some(1 + len)
+    }
+
+    /// Applies SET_REPORT `data` (ID byte first). False = rejected.
+    pub fn set_report(&mut self, rid: u8, data: &[u8]) -> bool {
+        if data.first() != Some(&rid) {
+            return false;
+        }
+        let body = &data[1..];
+        match rid {
+            id::STATE if body.len() == STATE_LEN => {
+                let (active, stage) = (body[0], body[1]);
+                if active as usize >= NUM_PROFILES {
+                    return false;
+                }
+                let p = &self.settings.profiles[active as usize];
+                if stage != 0xFF && stage >= p.stage_count {
+                    return false;
+                }
+                if active != self.settings.active {
+                    self.settings.active = active;
+                    self.pending.profile_changed = true;
+                }
+                if stage != 0xFF {
+                    self.settings.profiles[active as usize].stage = stage;
+                }
+                self.pending.settings_changed = true;
+                true
+            }
+            id::COMMAND if body.len() == COMMAND_LEN => {
+                let cmd = match body[0] {
+                    1 => Command::Save,
+                    2 => Command::Reload,
+                    3 => Command::Defaults,
+                    _ => return false,
+                };
+                self.pending.command = Some(cmd);
+                true
+            }
+            r if (id::PROFILE..id::PROFILE + NUM_PROFILES as u8).contains(&r)
+                && body.len() == PROFILE_LEN =>
+            {
+                let Some(p) = Profile::decode(body) else {
+                    return false;
+                };
+                self.settings.profiles[(r - id::PROFILE) as usize] = p;
+                self.pending.settings_changed = true;
+                true
+            }
+            id::WHEEL_CONFIG if body.len() == WHEEL_CONFIG_LEN => {
+                let Some(w) = WheelConfig::decode(body) else {
+                    return false;
+                };
+                self.settings.wheel = w;
+                self.pending.settings_changed = true;
+                true
+            }
+            id::SENSOR_INIT if body.len() == SENSOR_INIT_LEN => self.set_sensor_init(body),
+            id::LED if body.len() == LED_LEN => match decode_led(body) {
+                Some(led) => {
+                    self.pending.led = Some(led);
+                    true
+                }
+                None => false,
+            },
+            _ => false,
+        }
+    }
+}
+
+impl Ctl {
+    /// Report 0x40: `[op, a, b, 0, data × 32]`.
+    /// * op 1, upload: copy `data[..b]` (b ≤ 32) to buffer offset `a`;
+    /// * op 2, commit: store the first `a` pairs of the buffer;
+    /// * op 3, erase the stored script.
+    fn set_sensor_init(&mut self, body: &[u8]) -> bool {
+        let (op, a, b) = (body[0], body[1] as usize, body[2] as usize);
+        match op {
+            1 if b <= SENSOR_CHUNK && a + b <= SENSOR_MAX_BYTES => {
+                self.sensor_buf[a..a + b].copy_from_slice(&body[4..4 + b]);
+                true
+            }
+            2 if (1..=SENSOR_MAX_PAIRS).contains(&a) => {
+                self.pending.sensor_init = Some(SensorInitOp::Write(a as u8));
+                true
+            }
+            3 => {
+                self.pending.sensor_init = Some(SensorInitOp::Erase);
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Status for report 0x40 of a stored `script`.
+pub fn sensor_init_stored(script: &[u8]) -> (u8, u32) {
+    ((script.len() / 2) as u8, crc32(script))
+}
+
+fn encode_led(led: Option<HostLed>) -> [u8; LED_LEN] {
+    let mut b = [0u8; LED_LEN];
+    if let Some(l) = led {
+        b[0] = 1;
+        b[1] = l.effect as u8;
+        b[2..4].copy_from_slice(&l.period_ms.to_le_bytes());
+        b[4] = l.timeout_s;
+        b[5] = l.brightness;
+        for (i, c) in l.zones.iter().enumerate() {
+            b[6 + 3 * i..9 + 3 * i].copy_from_slice(&[c.r, c.g, c.b]);
+        }
+    }
+    b
+}
+
+/// `Some(None)` = release to firmware; `None` = invalid.
+fn decode_led(b: &[u8]) -> Option<Option<HostLed>> {
+    match b[0] {
+        0 => Some(None),
+        1 => {
+            let mut zones = [Rgb::new(0, 0, 0); NUM_ZONES];
+            for (i, z) in zones.iter_mut().enumerate() {
+                *z = Rgb::new(b[6 + 3 * i], b[7 + 3 * i], b[8 + 3 * i]);
+            }
+            Some(Some(HostLed {
+                zones,
+                brightness: b[5],
+                effect: Effect::from_code(b[1])?,
+                period_ms: u16::from_le_bytes([b[2], b[3]]),
+                timeout_s: b[4],
+            }))
+        }
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ctl() -> Ctl {
+        Ctl::new(Settings::default(), [0, 1, 0])
+    }
+
+    fn get(c: &mut Ctl, rid: u8) -> Vec<u8> {
+        let mut buf = [0u8; MAX_REPORT];
+        let n = c.get_report(rid, &mut buf).unwrap();
+        buf[..n].to_vec()
+    }
+
+    #[test]
+    fn descriptor_lengths_match_reports() {
+        // Every Report ID item is followed by its Report Count.
+        let d = REPORT_DESCRIPTOR;
+        let mut c = ctl();
+        let mut i = 0;
+        let mut seen = 0;
+        while i + 3 < d.len() {
+            if d[i] == 0x85 && d[i + 2] == 0x95 {
+                assert_eq!(get(&mut c, d[i + 1]).len(), 1 + d[i + 3] as usize);
+                seen += 1;
+            }
+            i += 1;
+        }
+        assert_eq!(seen, 10);
+    }
+
+    #[test]
+    fn info_and_state() {
+        let mut c = ctl();
+        assert_eq!(get(&mut c, id::INFO), [1, 3, 3, 5, 3, 0, 1, 0]);
+        assert_eq!(get(&mut c, id::STATE), [2, 0, 1, 0]);
+        assert!(c.get_report(0x77, &mut [0; MAX_REPORT]).is_none());
+    }
+
+    #[test]
+    fn set_state_switches_profile_and_stage() {
+        let mut c = ctl();
+        assert!(c.set_report(id::STATE, &[id::STATE, 2, 3, 0]));
+        assert_eq!((c.settings.active, c.settings.profile().stage), (2, 3));
+        let p = c.take_pending();
+        assert!(p.profile_changed && p.settings_changed);
+        assert_eq!(c.take_pending(), Pending::default());
+        // Stage out of range, profile out of range, wrong length, wrong ID.
+        assert!(!c.set_report(id::STATE, &[id::STATE, 0, 9, 0]));
+        assert!(!c.set_report(id::STATE, &[id::STATE, 3, 0, 0]));
+        assert!(!c.set_report(id::STATE, &[id::STATE, 0, 0]));
+        assert!(!c.set_report(id::STATE, &[id::INFO, 0, 0, 0]));
+        // 0xFF keeps the stage.
+        assert!(c.set_report(id::STATE, &[id::STATE, 0, 0xFF, 0]));
+        assert_eq!(c.settings.profile().stage, 1);
+    }
+
+    #[test]
+    fn profile_round_trip_and_validation() {
+        let mut c = ctl();
+        let mut r = get(&mut c, id::PROFILE + 1);
+        r[1] = 10; // colour red component
+        assert!(c.set_report(id::PROFILE + 1, &r));
+        assert_eq!(c.settings.profiles[1].colour.r, 10);
+        assert!(c.take_pending().settings_changed);
+        r[5] = 0; // no stages
+        assert!(!c.set_report(id::PROFILE + 1, &r));
+        assert_eq!(c.take_pending(), Pending::default());
+    }
+
+    #[test]
+    fn led_set_release_and_get() {
+        let mut c = ctl();
+        let mut r = vec![id::LED, 1, 2, 0xE8, 0x03, 5, 200];
+        r.extend([255, 0, 0, 0, 255, 0, 0, 0, 255]);
+        assert!(c.set_report(id::LED, &r));
+        let led = c.take_pending().led.unwrap().unwrap();
+        assert_eq!(led.effect, Effect::Breathe);
+        assert_eq!(
+            (led.period_ms, led.timeout_s, led.brightness),
+            (1000, 5, 200)
+        );
+        assert_eq!(led.zones[1], Rgb::new(0, 255, 0));
+        c.host_led = Some(led);
+        assert_eq!(get(&mut c, id::LED), r);
+        let mut off = [0u8; 16];
+        off[0] = id::LED;
+        assert!(c.set_report(id::LED, &off));
+        assert_eq!(c.take_pending().led, Some(None));
+        r[2] = 9; // bad effect
+        assert!(!c.set_report(id::LED, &r));
+    }
+
+    #[test]
+    fn wheel_log_drains() {
+        let mut c = ctl();
+        c.wheel_log.push(42, 0b01, false, 1);
+        let r = get(&mut c, id::WHEEL_LOG);
+        assert_eq!(r.len(), 1 + wheel_log::REPORT_LEN);
+        assert_eq!(&r[..9], &[id::WHEEL_LOG, 1, 0, 42, 0, 0, 0, 0b01, 1]);
+        assert_eq!(get(&mut c, id::WHEEL_LOG)[1], 0);
+    }
+
+    #[test]
+    fn wheel_config_get_set() {
+        let mut c = ctl();
+        assert_eq!(
+            get(&mut c, id::WHEEL_CONFIG),
+            [id::WHEEL_CONFIG, 2, 24, 0, 1]
+        );
+        assert!(c.set_report(id::WHEEL_CONFIG, &[id::WHEEL_CONFIG, 4, 18, 3, 0]));
+        assert_eq!(c.settings.wheel.per_detent, 4);
+        assert!(c.take_pending().settings_changed);
+        assert!(!c.set_report(id::WHEEL_CONFIG, &[id::WHEEL_CONFIG, 3, 18, 3, 0]));
+        assert!(!c.set_report(id::WHEEL_CONFIG, &[id::WHEEL_CONFIG, 2, 18, 3]));
+        assert_eq!(c.take_pending(), Pending::default());
+        assert_eq!(
+            get(&mut c, id::WHEEL_CONFIG),
+            [id::WHEEL_CONFIG, 4, 18, 3, 0]
+        );
+    }
+
+    #[test]
+    fn sensor_init_upload_commit_erase_and_status() {
+        let mut c = ctl();
+        let script: Vec<u8> = (0..40).collect();
+        for (i, chunk) in script.chunks(SENSOR_CHUNK).enumerate() {
+            let mut r = vec![id::SENSOR_INIT, 1, (i * SENSOR_CHUNK) as u8, chunk.len() as u8, 0];
+            r.extend_from_slice(chunk);
+            r.resize(1 + SENSOR_INIT_LEN, 0);
+            assert!(c.set_report(id::SENSOR_INIT, &r));
+        }
+        assert_eq!(c.take_pending(), Pending::default());
+        let mut commit = vec![0u8; 1 + SENSOR_INIT_LEN];
+        commit[..3].copy_from_slice(&[id::SENSOR_INIT, 2, 20]);
+        assert!(c.set_report(id::SENSOR_INIT, &commit));
+        assert_eq!(c.take_pending().sensor_init, Some(SensorInitOp::Write(20)));
+        assert_eq!(c.sensor_upload(20), &script[..]);
+        // Status as set by the main loop after writing the page.
+        c.sensor_init = SensorInitStatus {
+            stored: Some(sensor_init_stored(&script)),
+            running: true,
+        };
+        let r = get(&mut c, id::SENSOR_INIT);
+        assert_eq!(r.len(), 1 + SENSOR_INIT_LEN);
+        assert_eq!(r[1..3], [1, 20]);
+        assert_eq!(u32::from_le_bytes(r[3..7].try_into().unwrap()), crc32(&script));
+        assert_eq!(r[7], 1);
+        // Out of range chunk / commit, erase.
+        let mut bad = vec![0u8; 1 + SENSOR_INIT_LEN];
+        bad[..4].copy_from_slice(&[id::SENSOR_INIT, 1, 230, 20]);
+        assert!(!c.set_report(id::SENSOR_INIT, &bad));
+        bad[..4].copy_from_slice(&[id::SENSOR_INIT, 2, 121, 0]);
+        assert!(!c.set_report(id::SENSOR_INIT, &bad));
+        bad[..4].copy_from_slice(&[id::SENSOR_INIT, 3, 0, 0]);
+        assert!(c.set_report(id::SENSOR_INIT, &bad));
+        assert_eq!(c.take_pending().sensor_init, Some(SensorInitOp::Erase));
+    }
+
+    #[test]
+    fn commands() {
+        let mut c = ctl();
+        assert!(c.set_report(id::COMMAND, &[id::COMMAND, 1]));
+        assert_eq!(c.take_pending().command, Some(Command::Save));
+        assert!(!c.set_report(id::COMMAND, &[id::COMMAND, 7]));
+    }
+}

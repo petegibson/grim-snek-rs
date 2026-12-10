@@ -1,0 +1,9 @@
+/target
+# Never commit vendor data, backups of a mouse, or extracted sensor scripts.
+/vendor/
+/backup/
+*.bin
+!docs/**
+/docs/ref/
+__pycache__/
+/*.csv

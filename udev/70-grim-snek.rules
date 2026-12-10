@@ -1,0 +1,13 @@
+# Grim Snek (open DeathAdder V2 firmware): user access to the DFU bootloader,
+# the DFU runtime and the control HID interface, and let udisks mount the
+# NXP ROM USB drive used for backups and installing the bootloader.
+#
+# Install:
+#   sudo cp udev/70-grim-snek.rules /etc/udev/rules.d/
+#   sudo udevadm control --reload
+#
+# 1209:0001 is the shared pid.codes test ID, so the product string is matched too.
+SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="1209", ATTR{idProduct}=="0001", ATTR{product}=="Grim Snek DFU|DeathAdder V2 (open firmware)", MODE="0660", TAG+="uaccess"
+KERNEL=="hidraw*", ATTRS{idVendor}=="1209", ATTRS{idProduct}=="0001", ATTRS{product}=="DeathAdder V2 (open firmware)", MODE="0660", TAG+="uaccess"
+# NXP LPC ROM USB ISP drive (1fc9:001a, label "CRP DISABLD").
+SUBSYSTEM=="block", ATTRS{idVendor}=="1fc9", ATTRS{idProduct}=="001a", ENV{UDISKS_SYSTEM}="0"

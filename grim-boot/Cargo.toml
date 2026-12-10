@@ -1,0 +1,10 @@
+[package]
+name = "grim-boot"
+description = "Flash layout, app image header and DFU request mailbox shared by the Grim Snek bootloader, firmware and xtask"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[target.'cfg(target_os = "none")'.dependencies]
+cortex-m = "0.7.7"

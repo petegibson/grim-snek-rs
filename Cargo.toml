@@ -1,0 +1,36 @@
+[workspace]
+resolver = "2"
+members = [
+    "lpc51u68-pac",
+    "lpc51u68-hal",
+    "grim-boot",
+    "bootloader",
+    "da2-logic",
+    "firmware",
+    "xtask",
+]
+# The bootloader only builds for the MCU (`just build-bootloader`). With no
+# -p, plain `cargo test` runs the host tests (the firmware is an empty stub
+# on the host). Use the justfile for building, packing and flashing.
+default-members = ["grim-boot", "da2-logic", "firmware", "xtask"]
+
+[workspace.package]
+edition = "2021"
+license = "MIT OR Apache-2.0"
+version = "0.1.0"
+publish = false
+
+[profile.dev]
+opt-level = "s"
+debug = true
+
+[profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+debug = true          # symbols only live in the ELF, not in the .bin
+panic = "abort"
+overflow-checks = false
+
+[profile.dev.package.lpc51u68-pac]
+opt-level = "s"
