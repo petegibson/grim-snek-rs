@@ -47,10 +47,10 @@ just backup /dev/sdX          # stock firmware still installed: backup + extract
 just sensor-init              # after installing Grim Snek: store the newest one
 ```
 
-`tools/extract/extract_sensor_init.py` reads either a flash backup
-(`firmware.bin` from the ROM USB drive) or Razer's official updater
-(`DeathAdder V2_FirmwareUpdater_v1.04.01_r1.exe`). It finds the script as the
-longest run of back-to-back register-write calls in the firmware code. v1.04.01
+`tools/extract/extract_sensor_init.py` reads a flash backup (`firmware.bin`
+from the ROM USB drive) taken while the stock firmware is installed. It finds
+the script as the longest run of back-to-back register-write calls in the
+firmware code. Stock firmware v1.04.01
 gives 94 pairs (188 bytes), sha256
 `74bba7638171c468b8f69fee478686bc0c87d5942a114b394a481c624b0983ce`.
 

@@ -28,7 +28,7 @@ just build && just test
 Then follow [`docs/boot-and-flash.md`](docs/boot-and-flash.md):
 
 ```sh
-just install-bootloader /dev/sdX   # backs up the stock flash first, then installs
+just install-bootloader /dev/sdX   # backs up the stock flash first, then installs (untested, see below)
 just flash-app                     # mouse plugged in holding the wheel click
 just sensor-init                   # store your own sensor power-up script
 just ctl info
@@ -36,8 +36,21 @@ just ctl info
 
 The sensor power-up script is Razer/PixArt data: it is not in this repo or in
 the firmware image. `just backup` extracts it from your own mouse's stock
-firmware (or use your copy of Razer's updater, `tools/extract/`). Without it,
-everything except pointer motion works and the logo blinks red.
+firmware. Without it, everything except pointer motion works and the logo
+blinks red.
+
+**Untested recipes:** `just backup` and `just install-bootloader` have not yet
+been run end to end. The bootloader was installed on the test mouse with the
+same drive commands, but the recipes as written (read-only backup mount,
+backup before install, extraction) are new. Restoring a stock backup is also
+untested (`docs/boot-and-flash.md`). Check each step's output.
+
+## USB IDs
+
+Grim Snek uses `1209:0001`, the shared **pid.codes test ID**: anyone may use
+it for private testing, so other devices may use it too. The udev rules and
+`tools/da2ctl.py` therefore also match the product string or the vendor
+usage page. Grim Snek never uses Razer's or NXP's IDs.
 
 Install `udev/70-grim-snek.rules` for access without root.
 

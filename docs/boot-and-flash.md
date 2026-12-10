@@ -40,6 +40,10 @@ switches it into the bootloader without any buttons (`just flash-app`).
 
 ## Before installing: back up the stock firmware
 
+> **Untested:** `just backup` and `just install-bootloader` have not yet been
+> run end to end on a mouse (the drive commands they use have). Check the
+> output of each step.
+
 The stock firmware is the only way back, and your own sensor power-up script
 comes out of it. Get the mouse into ROM USB mass storage: unplug it, hold
 **P0_31 (LQFP48 pin 9) to GND** (case open, fine wire to a GND pad), plug in

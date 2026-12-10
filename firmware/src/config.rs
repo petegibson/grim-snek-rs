@@ -3,8 +3,8 @@
 
 use da2_logic::debounce::Mode;
 
-/// TODO: placeholder USB IDs — pid.codes test VID/PID (0x1209:0x0001), only
-/// for private testing. Request a real pid.codes PID before distributing.
+/// The shared pid.codes test VID/PID (0x1209:0x0001); other devices may use
+/// it too, so host tools also match the product string (README "USB IDs").
 /// Never use Razer's IDs (1532:xxxx).
 pub const USB_VID: u16 = 0x1209;
 pub const USB_PID: u16 = 0x0001;

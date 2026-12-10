@@ -20,8 +20,8 @@ these docs and public references only.
   `backup/` are gitignored for local copies).
 - **The one exception is the sensor power-up script.** PixArt does not publish
   it. It is neither in the repo nor in the firmware image: each user extracts
-  it from their own mouse (`just backup`) or their own copy of Razer's updater
-  and stores it on the mouse (`just sensor-init`); see `sensor.md`.
+  it from a backup of their own mouse (`just backup`) and stores it on the
+  mouse (`just sensor-init`); see `sensor.md`.
 - Use the project's own USB IDs, never Razer's.
 
 ## Public references

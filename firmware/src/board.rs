@@ -29,9 +29,9 @@ pub struct Outputs {
     pub sensor_nreset: Pin,
     /// IS31FL3206 SDB, P0_20 (low = hardware shutdown).
     pub led_sdb: Pin,
-    /// P0_1 — purpose unknown, stock pulses it low at "certain events".
-    /// Held high here. VERIFY: open-questions #6, #19.
-    #[allow(dead_code)]
+    /// P0_1: idle high; must be low while sampling the left/right optical
+    /// switches (hardware.md "Buttons"). The circuit is untraced:
+    /// open-questions #6.
     pub p0_1: Pin,
 }
 

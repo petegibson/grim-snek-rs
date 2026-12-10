@@ -49,7 +49,7 @@ backup device:
     if python3 -I tools/extract/extract_sensor_init.py "$dir/firmware.bin" "$dir/sensor_init.bin"; then
         echo "After installing, store it with: just sensor-init $dir/sensor_init.bin"
     else
-        echo "No sensor script in this backup (not stock firmware?); use an older backup or the updater." >&2
+        echo "No sensor script in this backup (not stock firmware?); use a backup taken before installing." >&2
     fi
 
 # Back up the mouse, then install the bootloader via NXP ROM ISP.
