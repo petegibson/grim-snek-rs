@@ -5,7 +5,8 @@
 //! * wheel sampled every `WHEEL_SAMPLE_US`;
 //! * every 1 ms: host requests, buttons (debounced), profile/DPI/macro
 //!   actions, sensor Motion_Burst and one HID report if anything changed;
-//! * every `LED_FRAME_MS`: LED colours; settings saved `SAVE_DELAY_MS`
+//! * every `LED_FRAME_MS`: LED colours, faded after the idle timeout
+//!   (`da2_logic::idle`); settings saved `SAVE_DELAY_MS`
 //!   after the last change.
 
 use core::panic::PanicInfo;
@@ -25,10 +26,11 @@ use da2_logic::ctl::{self, Command, Ctl, SensorInitOp, SensorInitStatus};
 use da2_logic::debounce::DebounceBank;
 use da2_logic::detent::DetentDecoder;
 use da2_logic::dpi::Rgb;
+use da2_logic::idle::Idle;
 use da2_logic::hid::{MouseReport, MOUSE_REPORT_DESCRIPTOR};
 use da2_logic::is31fl3206::{self, Is31fl3206};
 use da2_logic::lighting::{Frame, Lighting, NUM_ZONES};
-use da2_logic::macro_rec::Macro;
+use da2_logic::macro_rec::{Macro, State as MacroState};
 use da2_logic::motion::MotionAccumulator;
 use da2_logic::paw3399::Paw3399;
 use da2_logic::settings::Settings;
@@ -175,6 +177,7 @@ fn main() -> ! {
     let mut wheel = new_wheel(a, b, wheel_cfg);
     let mut motion = MotionAccumulator::new();
     let mut lighting = Lighting::new();
+    let mut idle = Idle::new(0);
     let mut macro_rec = Macro::new();
     let mut record_held = false;
     let mut sent_buttons: u8 = 0;
@@ -205,6 +208,7 @@ fn main() -> ! {
             }
             if step != 0 {
                 motion.add_wheel(step);
+                idle.activity(ms);
             }
         }
 
@@ -229,6 +233,9 @@ fn main() -> ! {
         let mut save_now = false;
         if let Some(led) = pending.led {
             lighting.set_host(ms, led);
+        }
+        if pending.wake {
+            idle.activity(ms);
         }
         match pending.command {
             Some(Command::Save) => save_now = true,
@@ -284,6 +291,7 @@ fn main() -> ! {
         let map = ctl.ctl.settings.profile().buttons;
         let live = buttons::hid_buttons(&map, pressed);
         if changed != 0 {
+            idle.activity(ms);
             let act = buttons::actions(&map, pressed, changed);
             if act.profile {
                 ctl.ctl.settings.next_profile();
@@ -331,6 +339,11 @@ fn main() -> ! {
 
         // --- LEDs
         if ms.is_multiple_of(config::LED_FRAME_MS) {
+            if macro_rec.state() == MacroState::Playing {
+                // A macro clicking away keeps the LEDs on, so it is noticed.
+                idle.activity(ms);
+            }
+            let idle_level = idle.level(ms, &ctl.ctl.settings.idle);
             let p = ctl.ctl.settings.profile();
             let frame = Frame {
                 colour: p.colour,
@@ -338,6 +351,7 @@ fn main() -> ! {
                 macro_state: macro_rec.state(),
                 suspended,
                 sensor_missing: !sensor_ok,
+                idle_level,
             };
             let colours = lighting.render(ms, &frame);
             ctl.ctl.macro_state = macro_rec.state();
@@ -375,6 +389,8 @@ fn main() -> ! {
                     dy = dy.saturating_neg();
                 }
                 motion.add_motion(dx, dy);
+                let s = &ctl.ctl.settings;
+                idle.motion(ms, dx, dy, s.idle.wake_counts(s.profile().current_cpi()));
             }
         }
 

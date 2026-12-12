@@ -51,13 +51,33 @@ transitions per detent.
 **LED priority** (highest first): PC suspended (off) → profile blink →
 DPI flash (wheel only) → macro pulse → host colours → profile colour.
 
+**LED idle timeout.** After a set time without activity (default 30
+minutes) the LEDs fade over 2 s down to the idle brightness (default 0 =
+off; e.g. 20 keeps them faintly lit), whatever they were showing. A device-wide setting
+(report `0x21`, `da2ctl.py idle`); timeout 0 turns it off. Activity is:
+
+* any button press or release, or a wheel step: wakes at once;
+* the host writing LED colours, a profile, the active profile/stage or the
+  idle setting (`0x20`, `0x10`–`0x12`, `0x02`, `0x21`), reload or
+  defaults: wakes at once and restarts the timeout, so a status daemon
+  that sets colours keeps the LEDs lit;
+* a macro playing (keeps the LEDs on so a running macro is noticed);
+* mouse movement, but only a deliberate one: the net movement within one
+  second must reach the wake distance (default 5 mm, at the active DPI
+  stage's CPI). Vibration from people walking past or a bumped desk
+  makes the sensor report a few counts back and forth (which cancel) or a
+  small one-off shift: that neither wakes the LEDs nor keeps them awake.
+
+Only the LEDs sleep: pointer motion and clicks always reach the PC.
+
 **Saving.** Settings (all profiles, the active profile, each profile's
-current DPI stage, the wheel settings) are written to flash 2 s after the last change, only if
+current DPI stage, the wheel settings, the LED idle setting) are written to flash 2 s after the last change, only if
 they differ from what is saved. Storage is a ring of 32 × 256-byte pages
 at `0x3E000–0x3FFFF` (last 8 KiB); each save writes the next page with a
 CRC and sequence number, so a power cut mid-write falls back to the
 previous save. Saves from before the wheel settings existed (page format
-1) still load, with the default wheel settings. App updates over DFU only erase the sectors the image
+1) or the LED idle setting (format 2) still load, with the defaults for
+the missing settings. App updates over DFU only erase the sectors the image
 covers and leave settings alone; a DFU mass erase resets them to defaults.
 
 ## USB
@@ -79,11 +99,12 @@ Indices are 0-based on the wire (`da2ctl.py` shows them 1-based).
 
 | ID | Bytes after ID | Access | Contents |
 |---|---|---|---|
-| `0x01` info | 7 | get | protocol version (3), profiles (3), max DPI stages (5), LEDs (3), firmware major, minor, patch |
+| `0x01` info | 7 | get | protocol version (4), profiles (3), max DPI stages (5), LEDs (3), firmware major, minor, patch |
 | `0x02` state | 3 | get/set | active profile, its DPI stage (set: `0xFF` = keep), macro state (get only: 0 empty, 1 recording, 2 playing, 3 paused) |
 | `0x03` command | 1 | set | 1 save now, 2 reload saved settings, 3 restore defaults |
 | `0x10`–`0x12` profile 0–2 | 24 | get/set | see below |
 | `0x20` LEDs | 15 | get/set | see below |
+| `0x21` LED idle | 4 | get/set | u16 idle timeout in s (0 = never, default 1800), wake distance in mm (0 = any motion, default 5), idle brightness 0–255 scaling the LED output (0 = off, default). Saved like the profiles. Added in protocol version 4. |
 | `0x30` wheel log | 50 | get | diagnostics: event count (0–8), events dropped since last read, then 8 × 6-byte events: u32 timestamp µs, flags (bits 0–1 raw encoder state A<<1\|B, bit 7 position is a learnt shifted detent), i8 wheel step sent. An event is logged for every pin change and every sample that sent a step. Reading removes the events. `da2ctl.py wheel-log` uses it. |
 | `0x31` wheel config | 4 | get/set | transitions per detent (2 or 4), detents per turn (0 = no learning), rest state (A<<1\|B, 0–3), invert (0/1). Saved like the profiles. Added in protocol version 2. |
 | `0x40` sensor init | 36 | get/set | the sensor power-up script (`sensor.md`); see below. Added in protocol version 3. |

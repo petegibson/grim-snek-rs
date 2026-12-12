@@ -11,6 +11,7 @@ pub mod debounce;
 pub mod detent;
 pub mod dpi;
 pub mod hid;
+pub mod idle;
 pub mod image;
 pub mod is31fl3206;
 pub mod lighting;

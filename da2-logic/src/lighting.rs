@@ -8,6 +8,9 @@
 //! 5. host control (`crate::ctl`), until released or timed out;
 //! 6. the profile's colour at its brightness.
 //!
+//! Everything above 1 is then scaled by the idle level (`crate::idle`):
+//! after the idle timeout the LEDs fade down to the idle brightness.
+//!
 //! While the sensor has no power-up script (`crate::sensor_page`), the logo
 //! blinks red once a second instead of 3–6, so the missing `just sensor-init`
 //! step is obvious.
@@ -75,6 +78,8 @@ pub struct Frame {
     pub suspended: bool,
     /// The sensor is not running for lack of its power-up script.
     pub sensor_missing: bool,
+    /// Idle fade factor (`crate::idle::Idle::level`), 255 = awake.
+    pub idle_level: u8,
 }
 
 #[derive(Default)]
@@ -197,6 +202,9 @@ impl Lighting {
         if let Some((c, _)) = self.dpi {
             out[WHEEL_ZONE] = scaled(c, flash_b);
         }
+        if f.idle_level != 255 {
+            out = out.map(|c| scaled(c, f.idle_level));
+        }
         out
     }
 }
@@ -212,6 +220,7 @@ mod tests {
             macro_state: MacroState::Empty,
             suspended: false,
             sensor_missing: false,
+            idle_level: 255,
         }
     }
 
@@ -283,6 +292,16 @@ mod tests {
         // Timed out: back to the profile colour.
         assert_eq!(l.render(3000, &f)[0], Rgb::new(0, 255, 0));
         assert_eq!(l.host(), None);
+    }
+
+    #[test]
+    fn idle_level_scales_the_output() {
+        let mut l = Lighting::new();
+        let mut f = frame();
+        f.idle_level = 0;
+        assert_eq!(l.render(0, &f), [Rgb::new(0, 0, 0); 3]);
+        f.idle_level = 128;
+        assert_eq!(l.render(0, &f), [Rgb::new(0, scale(255, 128), 0); 3]);
     }
 
     #[test]

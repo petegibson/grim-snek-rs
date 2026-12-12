@@ -11,6 +11,8 @@ Examples:
   da2ctl.py led ff0000 --effect blink --period 500 --timeout 10
   da2ctl.py led ff0000 00ff00 0000ff       # bottom, logo, wheel
   da2ctl.py led release                    # hand the LEDs back to the firmware
+  da2ctl.py idle --timeout 600 --brightness 20   # dim the LEDs after 10 min idle
+  da2ctl.py idle --timeout 0               # never fade
   da2ctl.py save | reload | defaults
   da2ctl.py wheel-log                      # capture the scroll encoder, detent by detent
   da2ctl.py sensor-init write sensor_init.bin   # store your sensor power-up script
@@ -47,6 +49,7 @@ EFFECTS = {"solid": 0, "blink": 1, "breathe": 2}
 MACRO_STATES = ["empty", "recording", "playing", "paused"]
 ID_WHEEL, WHEEL_LEN, WHEEL_PER_REPORT = 0x30, 50, 8
 ID_WHEEL_CONFIG, WHEEL_CONFIG_LEN = 0x31, 4
+ID_LED_IDLE, LED_IDLE_LEN = 0x21, 4
 REST_STATES = ["00", "01", "10", "11"]
 ID_SENSOR_INIT, SENSOR_INIT_LEN, SENSOR_CHUNK, SENSOR_MAX_BYTES = 0x40, 36, 32, 240
 # sha256 of the DeathAdder V2 v1.04.01 script (94 pairs); other versions may work.
@@ -178,6 +181,16 @@ def show_wheel(w):
           f"{' and ' + REST_STATES[3 - rest] if per == 2 else ''}, direction {'inverted' if invert else 'normal'}")
 
 
+def show_idle(r):
+    timeout, wake_mm, brightness = struct.unpack("<HBB", r)
+    if not timeout:
+        print("led idle: off (LEDs never fade)")
+        return
+    level = "off" if brightness == 0 else f"brightness {brightness}/255"
+    print(f"led idle: after {timeout} s fade to {level}; wake on buttons, wheel, host LED writes "
+          f"or {'any motion' if wake_mm == 0 else f'{wake_mm} mm of motion'}")
+
+
 def sensor_status(dev):
     r = dev.get(ID_SENSOR_INIT, SENSOR_INIT_LEN)
     stored, pairs, crc, running = r[0], r[1], struct.unpack_from("<I", r, 2)[0], r[6]
@@ -282,6 +295,11 @@ def main():
     sp.add_argument("--detents", type=int, help="detents per turn (0 = unknown: no learning of shifted detents)")
     sp.add_argument("--rest", choices=REST_STATES, help="encoder state (A B) the wheel rests in")
     sp.add_argument("--invert", choices=["yes", "no"], help="reverse the scroll direction")
+    sp = sub.add_parser("idle", help="show or change the LED idle timeout")
+    sp.add_argument("--timeout", type=int, help="seconds without activity before the LEDs fade (0 = never; max 65535)")
+    sp.add_argument("--wake", type=int, help="mm of mouse movement that wakes the LEDs (0 = any motion)")
+    sp.add_argument("--brightness", type=int,
+                    help="idle brightness 0-255, scaling the normal LED output (0 = off)")
     sp = sub.add_parser("sensor-init", help="store, check or erase the sensor power-up script")
     sp.add_argument("action", choices=["status", "write", "erase"])
     sp.add_argument("file", nargs="?", help="script file for write (from `just backup` or the extractor)")
@@ -300,6 +318,8 @@ def main():
             show_profile(i, dev.get(ID_PROFILE + i, PROFILE_LEN), i == active)
         if info[0] >= 2:
             show_wheel(dev.get(ID_WHEEL_CONFIG, WHEEL_CONFIG_LEN))
+        if info[0] >= 4:
+            show_idle(dev.get(ID_LED_IDLE, LED_IDLE_LEN))
         if info[0] >= 3:
             show_sensor(dev)
     elif args.cmd == "select":
@@ -364,6 +384,23 @@ def main():
             dev.set(ID_WHEEL_CONFIG, new)
             print("changed (saved to flash after 2 s)")
         show_wheel(dev.get(ID_WHEEL_CONFIG, WHEEL_CONFIG_LEN))
+    elif args.cmd == "idle":
+        if dev.get(ID_INFO, LEN[ID_INFO])[0] < 4:
+            sys.exit("the firmware is too old for the LED idle timeout (protocol 4)")
+        r = dev.get(ID_LED_IDLE, LED_IDLE_LEN)
+        timeout, wake_mm, brightness = struct.unpack("<HBB", r)
+        for name, val, top in [("timeout", args.timeout, 65535), ("wake", args.wake, 255),
+                               ("brightness", args.brightness, 255)]:
+            if val is not None and not 0 <= val <= top:
+                sys.exit(f"--{name} must be 0..{top}")
+        new = struct.pack("<HBB",
+                          timeout if args.timeout is None else args.timeout,
+                          wake_mm if args.wake is None else args.wake,
+                          brightness if args.brightness is None else args.brightness)
+        if new != r:
+            dev.set(ID_LED_IDLE, new)
+            print("changed (saved to flash after 2 s)")
+        show_idle(dev.get(ID_LED_IDLE, LED_IDLE_LEN))
     elif args.cmd == "sensor-init":
         sensor_init(dev, args)
     elif args.cmd == "wheel-log":

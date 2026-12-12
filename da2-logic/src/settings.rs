@@ -13,6 +13,7 @@ use crate::buttons::{Function, DEFAULT_MAP, NUM_INPUTS, PROFILE_INPUT};
 use crate::buttons::{SIDE_BACK_INPUT, SIDE_FORWARD_INPUT};
 use crate::detent::{WheelConfig, CONFIG_LEN as WHEEL_LEN};
 use crate::dpi::Rgb;
+use crate::idle::{IdleConfig, CONFIG_LEN as IDLE_LEN};
 use crate::paw3399::{CPI_MAX, CPI_MIN, CPI_STEP};
 
 pub const NUM_PROFILES: usize = 3;
@@ -21,17 +22,20 @@ pub const MAX_STAGES: usize = 5;
 pub const PROFILE_LEN: usize = 24;
 /// Encoded size of format version 1 settings: active profile + profiles.
 const SETTINGS_V1_LEN: usize = 1 + NUM_PROFILES * PROFILE_LEN;
-/// Encoded size of [`Settings`]: version 1 + wheel configuration.
-pub const SETTINGS_LEN: usize = SETTINGS_V1_LEN + WHEEL_LEN;
+/// Encoded size of format version 2 settings: version 1 + wheel configuration.
+const SETTINGS_V2_LEN: usize = SETTINGS_V1_LEN + WHEEL_LEN;
+/// Encoded size of [`Settings`]: version 2 + LED idle configuration.
+pub const SETTINGS_LEN: usize = SETTINGS_V2_LEN + IDLE_LEN;
 
 /// Flash page size (UM11071: 256-byte page erase / program).
 pub const PAGE_LEN: usize = 256;
 /// Pages in the storage ring.
 pub const STORE_PAGES: usize = 32;
 const MAGIC: &[u8; 4] = b"GSNK";
-/// Version 2 added the wheel configuration; version 1 pages still load,
-/// with the default wheel configuration.
-const FORMAT_VERSION: u8 = 2;
+/// Version 2 added the wheel configuration, version 3 the LED idle
+/// configuration; older pages still load, with the defaults for what they
+/// lack.
+const FORMAT_VERSION: u8 = 3;
 /// magic + version + seq
 const HEADER_LEN: usize = 4 + 1 + 4;
 
@@ -137,6 +141,8 @@ pub struct Settings {
     pub profiles: [Profile; NUM_PROFILES],
     /// Scroll-wheel encoder geometry; device-wide, not per profile.
     pub wheel: WheelConfig,
+    /// LED idle timeout; device-wide.
+    pub idle: IdleConfig,
 }
 
 impl Default for Settings {
@@ -176,6 +182,7 @@ impl Default for Settings {
                 },
             ],
             wheel: WheelConfig::default(),
+            idle: IdleConfig::default(),
         }
     }
 }
@@ -200,17 +207,24 @@ impl Settings {
         for (i, p) in self.profiles.iter().enumerate() {
             b[1 + i * PROFILE_LEN..1 + (i + 1) * PROFILE_LEN].copy_from_slice(&p.encode());
         }
-        b[SETTINGS_V1_LEN..].copy_from_slice(&self.wheel.encode());
+        b[SETTINGS_V1_LEN..SETTINGS_V2_LEN].copy_from_slice(&self.wheel.encode());
+        b[SETTINGS_V2_LEN..].copy_from_slice(&self.idle.encode());
         b
     }
 
-    /// Decodes [`SETTINGS_LEN`] bytes, or version 1's shorter encoding
-    /// (default wheel configuration).
+    /// Decodes [`SETTINGS_LEN`] bytes, or the shorter encodings of format
+    /// versions 1 and 2 (defaults for the missing parts).
     pub fn decode(b: &[u8]) -> Option<Self> {
-        let wheel = match b.len() {
-            SETTINGS_LEN => WheelConfig::decode(&b[SETTINGS_V1_LEN..])?,
-            SETTINGS_V1_LEN => WheelConfig::default(),
-            _ => return None,
+        if !matches!(b.len(), SETTINGS_V1_LEN | SETTINGS_V2_LEN | SETTINGS_LEN) {
+            return None;
+        }
+        let wheel = match b.get(SETTINGS_V1_LEN..SETTINGS_V2_LEN) {
+            Some(w) => WheelConfig::decode(w)?,
+            None => WheelConfig::default(),
+        };
+        let idle = match b.get(SETTINGS_V2_LEN..SETTINGS_LEN) {
+            Some(i) => IdleConfig::decode(i)?,
+            None => IdleConfig::default(),
         };
         if b[0] as usize >= NUM_PROFILES {
             return None;
@@ -223,6 +237,7 @@ impl Settings {
             active: b[0],
             profiles,
             wheel,
+            idle,
         })
     }
 }
@@ -244,6 +259,7 @@ pub fn encode_page(seq: u32, s: &Settings) -> [u8; PAGE_LEN] {
 pub fn decode_page(page: &[u8]) -> Option<(u32, Settings)> {
     let len = match page.get(4)? {
         1 => SETTINGS_V1_LEN,
+        2 => SETTINGS_V2_LEN,
         &FORMAT_VERSION => SETTINGS_LEN,
         _ => return None,
     };
@@ -393,5 +409,35 @@ mod tests {
         // Unknown versions are ignored.
         page[4] = 9;
         assert_eq!(decode_page(&page), None);
+    }
+
+    #[test]
+    fn version_2_pages_load_with_the_default_idle_timeout() {
+        let mut s = Settings::default();
+        s.wheel.detents = 18;
+        let end = HEADER_LEN + SETTINGS_V2_LEN;
+        let mut page = [0xffu8; PAGE_LEN];
+        page[..4].copy_from_slice(MAGIC);
+        page[4] = 2;
+        page[5..9].copy_from_slice(&4u32.to_le_bytes());
+        page[HEADER_LEN..end].copy_from_slice(&s.encode()[..SETTINGS_V2_LEN]);
+        let crc = crc32(&page[..end]);
+        page[end..end + 4].copy_from_slice(&crc.to_le_bytes());
+        let (_, loaded) = decode_page(&page).unwrap();
+        assert_eq!(loaded.wheel.detents, 18);
+        assert_eq!(loaded.idle, IdleConfig::default());
+    }
+
+    #[test]
+    fn idle_config_round_trips() {
+        let s = Settings {
+            idle: IdleConfig {
+                timeout_s: 0,
+                wake_mm: 12,
+                brightness: 9,
+            },
+            ..Settings::default()
+        };
+        assert_eq!(decode_page(&encode_page(6, &s)), Some((6, s)));
     }
 }

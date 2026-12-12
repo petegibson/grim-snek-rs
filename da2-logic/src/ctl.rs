@@ -11,12 +11,14 @@
 //! | 0x03 cmd    | 1   | set     | 1 = save now, 2 = reload saved, 3 = restore defaults |
 //! | 0x10..=0x12 | 24  | get/set | profile 0..=2 (`settings::Profile::encode`) |
 //! | 0x20 led    | 15  | get/set | mode, effect, period (u16), timeout s, brightness, 3 × RGB |
+//! | 0x21 led idle | 4 | get/set | idle timeout s (u16, 0 = never), wake distance mm, idle brightness (`crate::idle::IdleConfig`) |
 //! | 0x30 wheel  | 50  | get     | drains up to 8 wheel encoder events (`crate::wheel_log`) |
 //! | 0x31 wheel config | 4 | get/set | transitions per detent, detents per turn, rest state, invert (`crate::detent::WheelConfig`) |
 //! | 0x40 sensor init | 36 | get/set | upload / erase the sensor power-up script (`crate::sensor_page`); get = status |
 
 use crate::detent::{WheelConfig, CONFIG_LEN as WHEEL_CONFIG_LEN};
 use crate::dpi::Rgb;
+use crate::idle::{IdleConfig, CONFIG_LEN as IDLE_CONFIG_LEN};
 use crate::lighting::{Effect, HostLed, NUM_ZONES};
 use crate::macro_rec::State as MacroState;
 use crate::sensor_page::{MAX_BYTES as SENSOR_MAX_BYTES, MAX_PAIRS as SENSOR_MAX_PAIRS};
@@ -24,7 +26,8 @@ use crate::settings::{crc32, Profile, Settings, MAX_STAGES, NUM_PROFILES, PROFIL
 use crate::wheel_log::{self, WheelLog};
 
 /// 2: added the wheel configuration report. 3: added the sensor init report.
-pub const PROTOCOL_VERSION: u8 = 3;
+/// 4: added the LED idle report.
+pub const PROTOCOL_VERSION: u8 = 4;
 /// Largest report including its ID byte.
 pub const MAX_REPORT: usize = 1 + wheel_log::REPORT_LEN;
 
@@ -34,6 +37,7 @@ pub mod id {
     pub const COMMAND: u8 = 0x03;
     pub const PROFILE: u8 = 0x10;
     pub const LED: u8 = 0x20;
+    pub const LED_IDLE: u8 = 0x21;
     pub const WHEEL_LOG: u8 = 0x30;
     pub const WHEEL_CONFIG: u8 = 0x31;
     pub const SENSOR_INIT: u8 = 0x40;
@@ -63,6 +67,7 @@ pub const REPORT_DESCRIPTOR: &[u8] = &[
     0x85, id::PROFILE + 1, 0x95, PROFILE_LEN as u8, 0x09, 0x11, 0xB1, 0x02,
     0x85, id::PROFILE + 2, 0x95, PROFILE_LEN as u8, 0x09, 0x12, 0xB1, 0x02,
     0x85, id::LED, 0x95, LED_LEN as u8, 0x09, 0x20, 0xB1, 0x02,
+    0x85, id::LED_IDLE, 0x95, IDLE_CONFIG_LEN as u8, 0x09, 0x21, 0xB1, 0x02,
     0x85, id::WHEEL_LOG, 0x95, wheel_log::REPORT_LEN as u8, 0x09, 0x30, 0xB1, 0x02,
     0x85, id::WHEEL_CONFIG, 0x95, WHEEL_CONFIG_LEN as u8, 0x09, 0x31, 0xB1, 0x02,
     0x85, id::SENSOR_INIT, 0x95, SENSOR_INIT_LEN as u8, 0x09, 0x40, 0xB1, 0x02,
@@ -86,6 +91,9 @@ pub struct Pending {
     /// `Some(x)`: the host set (`Some`) or released (`None`) the LEDs.
     pub led: Option<Option<HostLed>>,
     pub command: Option<Command>,
+    /// The host changed what the LEDs show (LED, profile, state or idle
+    /// report, reload, defaults): restart the LED idle timeout.
+    pub wake: bool,
     pub sensor_init: Option<SensorInitOp>,
 }
 
@@ -204,6 +212,10 @@ impl Ctl {
                 body[..WHEEL_CONFIG_LEN].copy_from_slice(&self.settings.wheel.encode());
                 WHEEL_CONFIG_LEN
             }
+            id::LED_IDLE => {
+                body[..IDLE_CONFIG_LEN].copy_from_slice(&self.settings.idle.encode());
+                IDLE_CONFIG_LEN
+            }
             id::SENSOR_INIT => {
                 let s = self.sensor_init;
                 let (pairs, crc) = s.stored.unwrap_or((0, 0));
@@ -225,6 +237,18 @@ impl Ctl {
             return false;
         }
         let body = &data[1..];
+        let ok = self.apply_set(rid, body);
+        if ok
+            && (matches!(rid, id::STATE | id::LED | id::LED_IDLE)
+                || (id::PROFILE..id::PROFILE + NUM_PROFILES as u8).contains(&rid)
+                || matches!(self.pending.command, Some(Command::Reload | Command::Defaults)))
+        {
+            self.pending.wake = true;
+        }
+        ok
+    }
+
+    fn apply_set(&mut self, rid: u8, body: &[u8]) -> bool {
         match rid {
             id::STATE if body.len() == STATE_LEN => {
                 let (active, stage) = (body[0], body[1]);
@@ -270,6 +294,14 @@ impl Ctl {
                     return false;
                 };
                 self.settings.wheel = w;
+                self.pending.settings_changed = true;
+                true
+            }
+            id::LED_IDLE if body.len() == IDLE_CONFIG_LEN => {
+                let Some(i) = IdleConfig::decode(body) else {
+                    return false;
+                };
+                self.settings.idle = i;
                 self.pending.settings_changed = true;
                 true
             }
@@ -380,13 +412,13 @@ mod tests {
             }
             i += 1;
         }
-        assert_eq!(seen, 10);
+        assert_eq!(seen, 11);
     }
 
     #[test]
     fn info_and_state() {
         let mut c = ctl();
-        assert_eq!(get(&mut c, id::INFO), [1, 3, 3, 5, 3, 0, 1, 0]);
+        assert_eq!(get(&mut c, id::INFO), [1, 4, 3, 5, 3, 0, 1, 0]);
         assert_eq!(get(&mut c, id::STATE), [2, 0, 1, 0]);
         assert!(c.get_report(0x77, &mut [0; MAX_REPORT]).is_none());
     }
@@ -509,6 +541,33 @@ mod tests {
         bad[..4].copy_from_slice(&[id::SENSOR_INIT, 3, 0, 0]);
         assert!(c.set_report(id::SENSOR_INIT, &bad));
         assert_eq!(c.take_pending().sensor_init, Some(SensorInitOp::Erase));
+    }
+
+    #[test]
+    fn led_idle_get_set_and_wake() {
+        let mut c = ctl();
+        assert_eq!(get(&mut c, id::LED_IDLE), [id::LED_IDLE, 0x08, 0x07, 5, 0]);
+        assert!(c.set_report(id::LED_IDLE, &[id::LED_IDLE, 60, 0, 10, 30]));
+        let i = c.settings.idle;
+        assert_eq!((i.timeout_s, i.wake_mm, i.brightness), (60, 10, 30));
+        let p = c.take_pending();
+        assert!(p.settings_changed && p.wake);
+        assert!(!c.set_report(id::LED_IDLE, &[id::LED_IDLE, 60, 0, 10]));
+        assert_eq!(c.take_pending(), Pending::default());
+        // Host LED colours wake; wheel config and rejected writes do not.
+        let mut led = vec![0u8; 16];
+        led[..2].copy_from_slice(&[id::LED, 1]);
+        assert!(c.set_report(id::LED, &led));
+        assert!(c.take_pending().wake);
+        assert!(c.set_report(id::WHEEL_CONFIG, &[id::WHEEL_CONFIG, 4, 18, 3, 0]));
+        assert!(!c.take_pending().wake);
+        led[2] = 9;
+        assert!(!c.set_report(id::LED, &led));
+        assert!(!c.take_pending().wake);
+        assert!(c.set_report(id::COMMAND, &[id::COMMAND, 3]));
+        assert!(c.take_pending().wake);
+        assert!(c.set_report(id::COMMAND, &[id::COMMAND, 1]));
+        assert!(!c.take_pending().wake);
     }
 
     #[test]
