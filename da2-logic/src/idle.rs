@@ -27,21 +27,21 @@ pub const FADE_MS: u32 = 2000;
 /// Device-wide idle settings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct IdleConfig {
-    /// Seconds without activity before the LEDs fade out; 0 = never.
+    /// Seconds without activity before the LEDs fade; 0 = never (default).
     pub timeout_s: u16,
     /// Net sensor movement that counts as activity, in mm (0 = any motion).
     pub wake_mm: u8,
     /// Brightness while idle, scaling the normal LED output: 0 = off,
-    /// 255 = unchanged.
+    /// 255 = unchanged; default 10 (a faint glow).
     pub brightness: u8,
 }
 
 impl Default for IdleConfig {
     fn default() -> Self {
         Self {
-            timeout_s: 30 * 60,
+            timeout_s: 0,
             wake_mm: 5,
-            brightness: 0,
+            brightness: 10,
         }
     }
 }
@@ -151,16 +151,17 @@ mod tests {
     fn cfg(timeout_s: u16) -> IdleConfig {
         IdleConfig {
             timeout_s,
-            ..IdleConfig::default()
+            wake_mm: 5,
+            brightness: 0,
         }
     }
 
     #[test]
-    fn config_round_trips_and_defaults_to_30_minutes() {
+    fn config_round_trips_and_defaults_to_no_timeout() {
         let c = IdleConfig::default();
-        assert_eq!(c.timeout_s, 1800);
+        assert_eq!((c.timeout_s, c.wake_mm, c.brightness), (0, 5, 10));
         assert_eq!(IdleConfig::decode(&c.encode()), Some(c));
-        assert_eq!(c.encode(), [0x08, 0x07, 5, 0]);
+        assert_eq!(c.encode(), [0, 0, 5, 10]);
         assert_eq!(IdleConfig::decode(&[0, 0, 0]), None);
         // 5 mm at 1600 CPI ≈ 315 counts.
         assert_eq!(c.wake_counts(1600), 314);

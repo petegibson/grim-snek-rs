@@ -5,8 +5,9 @@
 3. [`leds.md`](leds.md): IS31FL3206 RGB LED driver.
 4. [`boot-and-flash.md`](boot-and-flash.md): flash layout, backup, installing, recovery.
 5. [`BUILD.md`](BUILD.md): workspace, building, testing.
-6. [`host-protocol.md`](host-protocol.md): profiles, LEDs, macros, the wheel,
-   settings storage and the control protocol (`tools/da2ctl.py`).
+6. [`host-protocol.md`](host-protocol.md): profiles, LEDs (including the idle
+   timeout), macros, the wheel, settings storage and the control protocol
+   (`tools/da2ctl.py`).
 7. [`open-questions.md`](open-questions.md): things still to verify on hardware.
 
 ## Sources and contribution rules

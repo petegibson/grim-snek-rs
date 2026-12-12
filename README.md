@@ -7,7 +7,8 @@ with or endorsed by Razer.
 - Plain USB HID mouse plus a vendor control interface; no driver needed.
 - 3 on-board profiles with colour, brightness, up to 5 DPI stages and button
   mapping; stored in flash.
-- Macro record/playback, host-controlled LEDs.
+- Macro record/playback, host-controlled LEDs, optional LED idle timeout
+  (fade to off or a dim glow; ignores desk vibration).
 - Scroll wheel decoder that learns the encoder's detent positions
   (configurable for other encoders).
 - USB DFU bootloader: firmware updates with `dfu-util`, with button-chord

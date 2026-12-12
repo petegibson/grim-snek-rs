@@ -50,11 +50,25 @@ transitions per detent.
 
 **LED priority** (highest first): PC suspended (off) → profile blink →
 DPI flash (wheel only) → macro pulse → host colours → profile colour.
+After the idle timeout (below) the result is dimmed to the idle
+brightness.
 
-**LED idle timeout.** After a set time without activity (default 30
-minutes) the LEDs fade over 2 s down to the idle brightness (default 0 =
-off; e.g. 20 keeps them faintly lit), whatever they were showing. A device-wide setting
-(report `0x21`, `da2ctl.py idle`); timeout 0 turns it off. Activity is:
+**LED idle timeout.** Off by default. With a timeout set, after that many
+seconds without activity the LEDs fade over 2 s down to the idle
+brightness, whatever they were showing. The idle brightness scales the
+normal output: 0 turns the LEDs off, the default 10 leaves a faint glow
+(10/255 of normal), 255 changes nothing. Waking is instant, at full
+brightness. A device-wide setting (report `0x21`), saved with the
+profiles:
+
+```sh
+da2ctl.py idle --timeout 1800            # fade after 30 min idle
+da2ctl.py idle --brightness 0            # ... to off instead of a glow
+da2ctl.py idle --wake 10                 # need 10 mm of movement to wake
+da2ctl.py idle --timeout 0               # never fade (default)
+```
+
+Activity is:
 
 * any button press or release, or a wheel step: wakes at once;
 * the host writing LED colours, a profile, the active profile/stage or the
@@ -105,7 +119,7 @@ Indices are 0-based on the wire (`da2ctl.py` shows them 1-based).
 | `0x03` command | 1 | set | 1 save now, 2 reload saved settings, 3 restore defaults |
 | `0x10`–`0x12` profile 0–2 | 24 | get/set | see below |
 | `0x20` LEDs | 15 | get/set | see below |
-| `0x21` LED idle | 4 | get/set | u16 idle timeout in s (0 = never, default 1800), wake distance in mm (0 = any motion, default 5), idle brightness 0–255 scaling the LED output (0 = off, default). Saved like the profiles. Added in protocol version 4. |
+| `0x21` LED idle | 4 | get/set | u16 idle timeout in s (0 = never, the default), wake distance in mm (0 = any motion; default 5), idle brightness 0–255 scaling the LED output (0 = off; default 10). Saved like the profiles. Added in protocol version 4. |
 | `0x30` wheel log | 50 | get | diagnostics: event count (0–8), events dropped since last read, then 8 × 6-byte events: u32 timestamp µs, flags (bits 0–1 raw encoder state A<<1\|B, bit 7 position is a learnt shifted detent), i8 wheel step sent. An event is logged for every pin change and every sample that sent a step. Reading removes the events. `da2ctl.py wheel-log` uses it. |
 | `0x31` wheel config | 4 | get/set | transitions per detent (2 or 4), detents per turn (0 = no learning), rest state (A<<1\|B, 0–3), invert (0/1). Saved like the profiles. Added in protocol version 2. |
 | `0x40` sensor init | 36 | get/set | the sensor power-up script (`sensor.md`); see below. Added in protocol version 3. |

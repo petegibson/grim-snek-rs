@@ -546,7 +546,7 @@ mod tests {
     #[test]
     fn led_idle_get_set_and_wake() {
         let mut c = ctl();
-        assert_eq!(get(&mut c, id::LED_IDLE), [id::LED_IDLE, 0x08, 0x07, 5, 0]);
+        assert_eq!(get(&mut c, id::LED_IDLE), [id::LED_IDLE, 0, 0, 5, 10]);
         assert!(c.set_report(id::LED_IDLE, &[id::LED_IDLE, 60, 0, 10, 30]));
         let i = c.settings.idle;
         assert_eq!((i.timeout_s, i.wake_mm, i.brightness), (60, 10, 30));

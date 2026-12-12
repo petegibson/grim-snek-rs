@@ -12,7 +12,7 @@ Examples:
   da2ctl.py led ff0000 00ff00 0000ff       # bottom, logo, wheel
   da2ctl.py led release                    # hand the LEDs back to the firmware
   da2ctl.py idle --timeout 600 --brightness 20   # dim the LEDs after 10 min idle
-  da2ctl.py idle --timeout 0               # never fade
+  da2ctl.py idle --timeout 0               # never fade (default)
   da2ctl.py save | reload | defaults
   da2ctl.py wheel-log                      # capture the scroll encoder, detent by detent
   da2ctl.py sensor-init write sensor_init.bin   # store your sensor power-up script
@@ -296,10 +296,10 @@ def main():
     sp.add_argument("--rest", choices=REST_STATES, help="encoder state (A B) the wheel rests in")
     sp.add_argument("--invert", choices=["yes", "no"], help="reverse the scroll direction")
     sp = sub.add_parser("idle", help="show or change the LED idle timeout")
-    sp.add_argument("--timeout", type=int, help="seconds without activity before the LEDs fade (0 = never; max 65535)")
-    sp.add_argument("--wake", type=int, help="mm of mouse movement that wakes the LEDs (0 = any motion)")
+    sp.add_argument("--timeout", type=int, help="seconds without activity before the LEDs fade (0 = never, the default; max 65535)")
+    sp.add_argument("--wake", type=int, help="mm of mouse movement that wakes the LEDs (0 = any motion; default 5)")
     sp.add_argument("--brightness", type=int,
-                    help="idle brightness 0-255, scaling the normal LED output (0 = off)")
+                    help="idle brightness 0-255, scaling the normal LED output (0 = off; default 10)")
     sp = sub.add_parser("sensor-init", help="store, check or erase the sensor power-up script")
     sp.add_argument("action", choices=["status", "write", "erase"])
     sp.add_argument("file", nargs="?", help="script file for write (from `just backup` or the extractor)")
