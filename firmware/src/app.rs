@@ -30,7 +30,7 @@ use da2_logic::idle::Idle;
 use da2_logic::hid::{MouseReport, MOUSE_REPORT_DESCRIPTOR};
 use da2_logic::is31fl3206::{self, Is31fl3206};
 use da2_logic::lighting::{Frame, Lighting, NUM_ZONES};
-use da2_logic::macro_rec::{Macro, State as MacroState};
+use da2_logic::macro_rec::Macro;
 use da2_logic::motion::MotionAccumulator;
 use da2_logic::paw3399::Paw3399;
 use da2_logic::settings::Settings;
@@ -339,10 +339,6 @@ fn main() -> ! {
 
         // --- LEDs
         if ms.is_multiple_of(config::LED_FRAME_MS) {
-            if macro_rec.state() == MacroState::Playing {
-                // A macro clicking away keeps the LEDs on, so it is noticed.
-                idle.activity(ms);
-            }
             let idle_level = idle.level(ms, &ctl.ctl.settings.idle);
             let p = ctl.ctl.settings.profile();
             let frame = Frame {

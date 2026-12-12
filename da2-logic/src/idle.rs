@@ -12,6 +12,8 @@
 //!   forth (which cancel) or a small one-off shift, and neither wakes the
 //!   LEDs nor keeps them awake.
 //!
+//! Macro playback is not activity, so its LEDs fade too.
+//!
 //! Only the LEDs are affected: pointer motion and buttons always go to the
 //! host.
 

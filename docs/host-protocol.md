@@ -61,14 +61,15 @@ off; e.g. 20 keeps them faintly lit), whatever they were showing. A device-wide 
   idle setting (`0x20`, `0x10`–`0x12`, `0x02`, `0x21`), reload or
   defaults: wakes at once and restarts the timeout, so a status daemon
   that sets colours keeps the LEDs lit;
-* a macro playing (keeps the LEDs on so a running macro is noticed);
 * mouse movement, but only a deliberate one: the net movement within one
   second must reach the wake distance (default 5 mm, at the active DPI
   stage's CPI). Vibration from people walking past or a bumped desk
   makes the sensor report a few counts back and forth (which cancel) or a
   small one-off shift: that neither wakes the LEDs nor keeps them awake.
 
-Only the LEDs sleep: pointer motion and clicks always reach the PC.
+Macro playback is not activity: a looping macro's LEDs fade like any
+other. Only the LEDs sleep: pointer motion and clicks (including macro
+clicks) always reach the PC.
 
 **Saving.** Settings (all profiles, the active profile, each profile's
 current DPI stage, the wheel settings, the LED idle setting) are written to flash 2 s after the last change, only if
