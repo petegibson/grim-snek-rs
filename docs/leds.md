@@ -70,8 +70,8 @@ The firmware keeps every LED at 16 bits and recomputes the lighting every
    fading and colours keep their mix. PWM and current are never combined
    into in-between levels: real LEDs do not follow the nominal current
    ratios exactly, so those levels would not be evenly spaced.
-2. **At least 24 PWM steps** (`MIN_STEPS`) at the peak of an animation
-   (breathe, the macro pulses): a dimmer one is raised to 24 × 7/12 = 14
+2. **At least 32 PWM steps** (`MIN_STEPS`) at the peak of an animation
+   (breathe, the macro pulses): a dimmer one is raised to 32 × 7/12 = 18.7
    of 255, the whole colour together.
 3. **A floor of 4 PWM steps** (`FLOOR_STEPS`) at the LED's current for
    animations and the idle fade while it runs: below it every step is 25%

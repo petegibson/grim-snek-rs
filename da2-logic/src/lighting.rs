@@ -246,8 +246,8 @@ fn pulse(now: u32, period: u32) -> u16 {
 pub const SCALES_TWELFTHS: [u8; 4] = [7, 9, 11, 12];
 /// An animation's peak gets at least this many PWM steps at the lowest
 /// current, so it fades in fine steps: a dimmer animation is raised to
-/// it (24 × 7/12 = 14 of 255).
-pub const MIN_STEPS: u32 = 24;
+/// it (32 × 7/12 = 18.7 of 255).
+pub const MIN_STEPS: u32 = 32;
 /// Animations (breathe, pulses, the idle fade while it runs) dip no lower
 /// than this many PWM steps at their current: below it each step is 25% or
 /// more.
