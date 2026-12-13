@@ -11,6 +11,8 @@ Examples:
   da2ctl.py profile 1 --button forward=dpi-shift --shift-cpi 400   # hold for 400 CPI
   da2ctl.py profile 1 --zones ff0000 00ff00 0000ff --effect breathe --period 3000
   da2ctl.py profile 2 --effect spectrum --period 8000
+  da2ctl.py profile 1 --effect breathe --phase 0 0 180  # wheel and logo take turns
+  da2ctl.py profile 1 --zones ff0000 00ff00 0000ff --effect fade --phase 0 120 240
   da2ctl.py profile 1 --y-cpi 400,1600,0,0   # per-stage Y CPI (0 = same as X)
   da2ctl.py indicators --dpi off | --dpi-ms 800 | --profile-blink off
   da2ctl.py sensor --rotate -10 | --swap-xy yes --invert-x yes
@@ -47,7 +49,7 @@ MOUSE_REPORT_LEN = 7  # buttons, x (i16), y (i16), wheel, pan
 
 ID_INFO, ID_STATE, ID_COMMAND, ID_PROFILE, ID_LED = 0x01, 0x02, 0x03, 0x10, 0x20
 ID_CAPS, CAPS_LEN, ID_EVENT, EVENT_LEN = 0x04, 36, 0x05, 5
-ID_PROFILE_EXT, PROFILE_EXT_LEN = 0x18, 25
+ID_PROFILE_EXT = 0x18
 ID_INDICATORS, INDICATORS_LEN = 0x22, 4
 ID_SENSOR, SENSOR_LEN = 0x32, 3
 ID_INPUT = 0x33
@@ -56,7 +58,7 @@ RESET_CAUSES = ["power-on", "reset pin", "watchdog", "brown-out", "software"]
 RATES = {1000: 1, 500: 2, 250: 4, 125: 8}
 FEATURES = ["profiles", "profile-ext", "host-led", "led-idle", "indicators", "wheel-log",
             "wheel-config", "sensor", "input", "sensor-init", "events", "xy-cpi", "macros", "screen-y",
-            "diagnostics", "eager-debounce", "bootloader-info"]
+            "diagnostics", "eager-debounce", "bootloader-info", "led-phase"]
 LEN = {ID_INFO: 7, ID_STATE: 3, ID_COMMAND: 1, ID_LED: 15}
 PROFILE_LEN = 24
 NUM_PROFILES = 3
@@ -69,7 +71,7 @@ FUNCTIONS = {
     "macro-record": 0x20, "macro-toggle": 0x21,
 }
 FUNCTION_NAMES = {v: k for k, v in FUNCTIONS.items()}
-EFFECTS = {"solid": 0, "blink": 1, "breathe": 2, "spectrum": 3}
+EFFECTS = {"solid": 0, "blink": 1, "breathe": 2, "spectrum": 3, "fade": 4}
 EFFECT_NAMES = {v: k for k, v in EFFECTS.items()}
 MACRO_STATES = ["empty", "recording", "playing", "paused"]
 ID_WHEEL, WHEEL_LEN, WHEEL_PER_REPORT = 0x30, 50, 8
@@ -206,7 +208,11 @@ def show_profile(i, p, active, ext=None):
         effect = EFFECT_NAMES.get(ext[10], hex(ext[10]))
         period = struct.unpack_from("<H", ext, 11)[0]
         shift = struct.unpack_from("<H", ext, 13)[0]
-        print(f"  lighting: {zones}, {effect}" + (f" {period} ms" if ext[10] else "") + f"; dpi shift {shift}")
+        phase = ""
+        if len(ext) > 25 and any(ext[25:28]) and ext[10]:
+            phase = ", phase " + "/".join(str(round(b * 360 / 256)) for b in ext[25:28]) + " degrees"
+        print(f"  lighting: {zones}, {effect}" + (f" {period} ms" if ext[10] else "") + phase
+              + f"; dpi shift {shift}")
 
 
 def show_indicators(r):
@@ -223,6 +229,11 @@ def show_sensor_cfg(r):
 
 def protocol(dev):
     return dev.get(ID_INFO, LEN[ID_INFO])[0]
+
+
+def ext_len(proto):
+    """The profile extension gained the LED phases in protocol 8."""
+    return 28 if proto >= 8 else 25
 
 
 def input_len(dev):
@@ -284,7 +295,7 @@ def current_cpi(dev):
     x = struct.unpack_from("<H", p, 6 + 2 * stage)[0]
     if dev.get(ID_INFO, LEN[ID_INFO])[0] < 5:
         return x, x
-    e = dev.get(ID_PROFILE_EXT + active, PROFILE_EXT_LEN)
+    e = dev.get(ID_PROFILE_EXT + active, 25)  # Y CPI only
     if dev.get(ID_EVENT, EVENT_LEN)[4]:
         shift = struct.unpack_from("<H", e, 13)[0]
         return shift, shift
@@ -458,6 +469,8 @@ def main():
                     help="three colours (bottom logo wheel) instead of the profile colour, or 'off'")
     sp.add_argument("--effect", choices=EFFECTS, help="lighting effect")
     sp.add_argument("--period", type=int, help="effect period in ms (>= 100)")
+    sp.add_argument("--phase", nargs=3, type=float, metavar="DEG",
+                    help="how far each LED (bottom logo wheel) runs behind in the effect, in degrees of its period")
     sp = sub.add_parser("led", help="set the LEDs from the host, or release them")
     sp.add_argument("colours", nargs="+", help="'release', one RRGGBB for all, or three (bottom logo wheel)")
     sp.add_argument("--effect", choices=EFFECTS, default="solid")
@@ -519,7 +532,7 @@ def main():
         build = f" ({fw}; bootloader {boot})" if info[0] >= 6 else ""
         print(f"firmware {info[4]}.{info[5]}.{info[6]}{build}, protocol {info[0]}, macro {MACRO_STATES[macro]}")
         for i in range(info[1]):
-            ext = dev.get(ID_PROFILE_EXT + i, PROFILE_EXT_LEN) if info[0] >= 5 else None
+            ext = dev.get(ID_PROFILE_EXT + i, ext_len(info[0])) if info[0] >= 5 else None
             show_profile(i, dev.get(ID_PROFILE + i, PROFILE_LEN), i == active, ext)
         if info[0] >= 2:
             show_wheel(dev.get(ID_WHEEL_CONFIG, WHEEL_CONFIG_LEN))
@@ -562,12 +575,16 @@ def main():
             changed = True
         if changed:
             dev.set(ID_PROFILE + args.profile, p)
-        wants_ext = any(v is not None for v in (args.y_cpi, args.shift_cpi, args.zones, args.effect, args.period))
-        new_fw = dev.get(ID_INFO, LEN[ID_INFO])[0] >= 5
+        wants_ext = any(v is not None for v in
+                        (args.y_cpi, args.shift_cpi, args.zones, args.effect, args.period, args.phase))
+        proto = protocol(dev)
+        new_fw = proto >= 5
         if wants_ext and not new_fw:
             sys.exit("lighting, dpi shift and Y CPI need firmware with protocol 5")
+        if (args.phase or args.effect == "fade") and proto < 8:
+            sys.exit("--phase and the fade effect need firmware with protocol 8")
         if new_fw:
-            e = bytearray(dev.get(ID_PROFILE_EXT + args.profile, PROFILE_EXT_LEN))
+            e = bytearray(dev.get(ID_PROFILE_EXT + args.profile, ext_len(proto)))
             if args.zones == ["off"]:
                 e[0] = 0
             elif args.zones:
@@ -586,10 +603,12 @@ def main():
                 if len(ys) > MAX_STAGES:
                     sys.exit(f"at most {MAX_STAGES} Y CPI values")
                 e[15:25] = struct.pack("<5H", *(ys + [0] * (MAX_STAGES - len(ys))))
+            if args.phase:
+                e[25:28] = bytes(round(d % 360 * 256 / 360) % 256 for d in args.phase)
             if wants_ext:
                 dev.set(ID_PROFILE_EXT + args.profile, e)
         active = dev.get(ID_STATE, LEN[ID_STATE])[0]
-        ext = dev.get(ID_PROFILE_EXT + args.profile, PROFILE_EXT_LEN) if new_fw else None
+        ext = dev.get(ID_PROFILE_EXT + args.profile, ext_len(proto)) if new_fw else None
         show_profile(args.profile, dev.get(ID_PROFILE + args.profile, PROFILE_LEN), args.profile == active, ext)
     elif args.cmd == "led":
         if args.colours == ["release"]:

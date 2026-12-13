@@ -37,7 +37,7 @@ pub const PROFILE_LIGHTING_LEN: usize = 13;
 /// Shortest period for a profile's effect (no strobing).
 pub const MIN_EFFECT_PERIOD_MS: u16 = 100;
 /// Bit per [`Effect`] code, for the host capabilities report.
-pub const EFFECTS_MASK: u8 = 0b1111;
+pub const EFFECTS_MASK: u8 = 0b1_1111;
 const PROFILE_BLINK_MS: u32 = 120;
 const PROFILE_BLINKS: u32 = 3;
 const RECORD_PERIOD_MS: u32 = 800;
@@ -59,6 +59,9 @@ pub enum Effect {
     /// Cycles through the colour wheel once per period (zone colours are
     /// ignored).
     Spectrum = 3,
+    /// Fades through the three zone colours in turn (bottom, logo, wheel
+    /// colour) once per period.
+    Fade = 4,
 }
 
 impl Effect {
@@ -68,6 +71,7 @@ impl Effect {
             1 => Effect::Blink,
             2 => Effect::Breathe,
             3 => Effect::Spectrum,
+            4 => Effect::Fade,
             _ => return None,
         })
     }
@@ -135,6 +139,10 @@ pub struct ProfileLighting {
     pub effect: Effect,
     /// Effect period (ms), ≥ [`MIN_EFFECT_PERIOD_MS`].
     pub period_ms: u16,
+    /// How far each LED (bottom, logo, wheel) runs behind in the effect, in
+    /// 256ths of a period: effects that move across the LEDs. Encoded with
+    /// the profile extension (`settings::Profile::encode_ext`), not here.
+    pub phase: [u8; NUM_ZONES],
 }
 
 impl ProfileLighting {
@@ -145,10 +153,12 @@ impl ProfileLighting {
             zones: [colour; NUM_ZONES],
             effect: Effect::Solid,
             period_ms: 4000,
+            phase: [0; NUM_ZONES],
         }
     }
 
-    /// `[flags (bit 0 per_zone), 3 × RGB, effect, period_ms (u16 LE)]`.
+    /// `[flags (bit 0 per_zone), 3 × RGB, effect, period_ms (u16 LE)]`
+    /// (`phase` is not included).
     pub fn encode(&self) -> [u8; PROFILE_LIGHTING_LEN] {
         let mut b = [0u8; PROFILE_LIGHTING_LEN];
         b[0] = self.per_zone as u8;
@@ -177,6 +187,7 @@ impl ProfileLighting {
             zones,
             effect: Effect::from_code(b[10])?,
             period_ms,
+            phase: [0; NUM_ZONES],
         })
     }
 }
@@ -240,25 +251,44 @@ fn hue(h: u32) -> Rgb {
     }
 }
 
-/// `zones` with `effect` at time `t` into it, at `brightness`.
+/// `a` to `b`, `f` of the way (0..=255).
+fn mix(a: Rgb, b: Rgb, f: u32) -> Rgb {
+    let m = |x: u8, y: u8| ((u32::from(x) * (256 - f) + u32::from(y) * f) / 256) as u8;
+    Rgb::new(m(a.r, b.r), m(a.g, b.g), m(a.b, b.b))
+}
+
+/// `zones` with `effect` at time `t` into it, at `brightness`; LED `i`
+/// runs `phase[i]` 256ths of a period behind.
 fn animate(
     effect: Effect,
     period_ms: u16,
     t: u32,
     zones: [Rgb; NUM_ZONES],
+    phase: [u8; NUM_ZONES],
     brightness: u8,
 ) -> [Rgb; NUM_ZONES] {
     let period = u32::from(period_ms).max(2);
-    match effect {
-        Effect::Solid => zones.map(|c| scaled(c, brightness)),
-        Effect::Blink if t % period < period / 2 => zones.map(|c| scaled(c, brightness)),
-        Effect::Blink => [Rgb::new(0, 0, 0); NUM_ZONES],
-        Effect::Breathe => {
-            let b = scale(brightness, triangle(t, period));
-            zones.map(|c| scaled(c, b))
-        }
-        Effect::Spectrum => [scaled(hue(t % period * 1536 / period), brightness); NUM_ZONES],
+    let mut out = [Rgb::new(0, 0, 0); NUM_ZONES];
+    for (i, o) in out.iter_mut().enumerate() {
+        // Behind by phase: add the rest of the period instead of
+        // subtracting, so `t` never underflows.
+        let behind = u32::from(phase[i]) * period / 256;
+        let p = (t % period + period - behind) % period;
+        *o = match effect {
+            Effect::Solid => scaled(zones[i], brightness),
+            Effect::Blink if p < period / 2 => scaled(zones[i], brightness),
+            Effect::Blink => Rgb::new(0, 0, 0),
+            Effect::Breathe => scaled(zones[i], scale(brightness, triangle(p, period))),
+            Effect::Spectrum => scaled(hue(p * 1536 / period), brightness),
+            Effect::Fade => {
+                let x = p * NUM_ZONES as u32 * 256 / period;
+                let seg = (x / 256) as usize;
+                let c = mix(zones[seg], zones[(seg + 1) % NUM_ZONES], x % 256);
+                scaled(c, brightness)
+            }
+        };
     }
+    out
 }
 
 impl Lighting {
@@ -330,6 +360,7 @@ impl Lighting {
                     l.period_ms,
                     now.wrapping_sub(at),
                     l.zones,
+                    [0; NUM_ZONES],
                     l.brightness,
                 ),
                 None => {
@@ -339,7 +370,7 @@ impl Lighting {
                     } else {
                         [f.colour; NUM_ZONES]
                     };
-                    animate(p.effect, p.period_ms, now, zones, f.brightness)
+                    animate(p.effect, p.period_ms, now, zones, p.phase, f.brightness)
                 }
             },
         };
@@ -458,6 +489,7 @@ mod tests {
             zones,
             effect: Effect::Solid,
             period_ms: 1000,
+            phase: [0; 3],
         };
         assert_eq!(l.render(0, &f), zones);
         f.lighting.effect = Effect::Breathe;
@@ -471,19 +503,62 @@ mod tests {
     }
 
     #[test]
+    fn effects_with_phase_offsets() {
+        let mut l = Lighting::new();
+        let mut f = frame();
+        let (r, g, b) = (Rgb::new(255, 0, 0), Rgb::new(0, 255, 0), Rgb::new(0, 0, 255));
+        let white = Rgb::new(255, 255, 255);
+        f.lighting = ProfileLighting {
+            per_zone: true,
+            zones: [white; 3],
+            effect: Effect::Blink,
+            period_ms: 1000,
+            phase: [0, 0, 128],
+        };
+        // Wheel half a period behind: the two top LEDs alternate.
+        let off = Rgb::new(0, 0, 0);
+        assert_eq!(l.render(100, &f), [white, white, off]);
+        assert_eq!(l.render(600, &f), [off, off, white]);
+        // Breathe: the wheel is dark when the others peak.
+        f.lighting.effect = Effect::Breathe;
+        assert_eq!(l.render(500, &f), [white, white, off]);
+        assert_eq!(l.render(0, &f), [off, off, white]);
+        // Spectrum spread over the LEDs (a third of a turn apart).
+        f.lighting.effect = Effect::Spectrum;
+        f.lighting.phase = [0, 85, 171];
+        let o = l.render(0, &f);
+        assert_eq!(o[0], r);
+        assert!(o[1].b > 250 && o[1].r < 5 && o[2].g > 250, "{o:?}");
+        // Fade: through bottom, logo, wheel colours, each LED in turn.
+        f.lighting.effect = Effect::Fade;
+        f.lighting.zones = [r, g, b];
+        f.lighting.phase = [0; 3];
+        f.lighting.period_ms = 1500;
+        assert_eq!(l.render(0, &f), [r; 3]);
+        assert_eq!(l.render(500, &f), [g; 3]);
+        assert_eq!(l.render(1000, &f), [b; 3]);
+        let half = l.render(250, &f)[0];
+        assert!(half.r > 100 && half.g > 100 && half.b == 0, "{half:?}");
+        f.lighting.phase = [0, 85, 171];
+        assert_eq!(l.render(0, &f)[0], r);
+        assert!(l.render(0, &f)[2].g > 250, "wheel two thirds behind shows the logo colour");
+    }
+
+    #[test]
     fn lighting_and_indicators_encoding() {
         let p = ProfileLighting {
             per_zone: true,
             zones: [Rgb::new(1, 2, 3), Rgb::new(4, 5, 6), Rgb::new(7, 8, 9)],
             effect: Effect::Spectrum,
             period_ms: 3000,
+            phase: [0; 3],
         };
         assert_eq!(ProfileLighting::decode(&p.encode()), Some(p));
         let mut b = p.encode();
         b[11..13].copy_from_slice(&50u16.to_le_bytes());
         assert_eq!(ProfileLighting::decode(&b), None);
         b = p.encode();
-        b[10] = 4;
+        b[10] = 5;
         assert_eq!(ProfileLighting::decode(&b), None);
         let i = Indicators::default();
         assert_eq!(i.encode(), [1, 0xDC, 0x05, 1]);

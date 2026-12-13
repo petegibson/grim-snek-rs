@@ -6,7 +6,8 @@ with or endorsed by Razer.
 
 - Plain USB HID mouse plus a vendor control interface; no driver needed.
 - 3 on-board profiles with lighting (per-LED colours, solid / blink /
-  breathe / spectrum), up to 5 DPI stages with optional separate Y CPI, a
+  breathe / spectrum / fade, optionally offset per LED so they move across
+  the LEDs), up to 5 DPI stages with optional separate Y CPI, a
   hold-for-DPI-shift button and button mapping; stored in flash.
 - Report rate, button debounce (optionally eager on the mechanical
   buttons), sensor rotation/orientation and the DPI/profile indicators are

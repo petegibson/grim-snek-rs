@@ -17,7 +17,7 @@ use crate::detent::{WheelConfig, CONFIG_LEN as WHEEL_LEN};
 use crate::dpi::Rgb;
 use crate::idle::{IdleConfig, CONFIG_LEN as IDLE_LEN};
 use crate::input::{InputConfig, CONFIG_LEN as INPUT_LEN, CONFIG_V1_LEN as INPUT_V1_LEN};
-use crate::lighting::{Indicators, ProfileLighting, INDICATORS_LEN, PROFILE_LIGHTING_LEN};
+use crate::lighting::{Indicators, ProfileLighting, INDICATORS_LEN, NUM_ZONES, PROFILE_LIGHTING_LEN};
 use crate::orient::{SensorConfig, CONFIG_LEN as SENSOR_LEN};
 use crate::paw3399::{CPI_MAX, CPI_MIN, CPI_STEP};
 
@@ -31,14 +31,23 @@ const SETTINGS_V1_LEN: usize = 1 + NUM_PROFILES * PROFILE_LEN;
 const SETTINGS_V2_LEN: usize = SETTINGS_V1_LEN + WHEEL_LEN;
 /// Encoded size of format version 3 settings: version 2 + LED idle.
 const SETTINGS_V3_LEN: usize = SETTINGS_V2_LEN + IDLE_LEN;
+/// Encoded size of a profile extension before the LED phases (protocol
+/// < 8, settings format < 6).
+pub const PROFILE_EXT_V1_LEN: usize = PROFILE_LIGHTING_LEN + 2 + 2 * MAX_STAGES;
 /// Encoded size of one profile extension.
-pub const PROFILE_EXT_LEN: usize = PROFILE_LIGHTING_LEN + 2 + 2 * MAX_STAGES;
+pub const PROFILE_EXT_LEN: usize = PROFILE_EXT_V1_LEN + NUM_ZONES;
 /// Encoded size of format version 4 settings: version 3 + profile
 /// extensions, indicators, sensor orientation and input timing.
-const SETTINGS_V4_LEN: usize =
-    SETTINGS_V3_LEN + NUM_PROFILES * PROFILE_EXT_LEN + INDICATORS_LEN + SENSOR_LEN + INPUT_V1_LEN;
-/// Encoded size of [`Settings`]: version 4 + the input flags byte.
-pub const SETTINGS_LEN: usize = SETTINGS_V4_LEN - INPUT_V1_LEN + INPUT_LEN;
+const SETTINGS_V4_LEN: usize = SETTINGS_V3_LEN
+    + NUM_PROFILES * PROFILE_EXT_V1_LEN
+    + INDICATORS_LEN
+    + SENSOR_LEN
+    + INPUT_V1_LEN;
+/// Encoded size of format version 5 settings: version 4 + the input flags byte.
+const SETTINGS_V5_LEN: usize = SETTINGS_V4_LEN - INPUT_V1_LEN + INPUT_LEN;
+/// Encoded size of [`Settings`]: version 5 with the LED phases in the
+/// profile extensions.
+pub const SETTINGS_LEN: usize = SETTINGS_V5_LEN + NUM_PROFILES * NUM_ZONES;
 
 /// Flash page size (UM11071: 256-byte page erase / program).
 pub const PAGE_LEN: usize = 256;
@@ -47,9 +56,9 @@ pub const STORE_PAGES: usize = 32;
 const MAGIC: &[u8; 4] = b"GSNK";
 /// Version 2 added the wheel configuration, version 3 the LED idle
 /// configuration, version 4 the profile extensions, indicators, sensor
-/// orientation and input timing, version 5 the input flags; older pages
-/// still load, with the defaults for what they lack.
-const FORMAT_VERSION: u8 = 5;
+/// orientation and input timing, version 5 the input flags, version 6 the
+/// LED phases; older pages still load, with the defaults for what they lack.
+const FORMAT_VERSION: u8 = 6;
 /// magic + version + seq
 const HEADER_LEN: usize = 4 + 1 + 4;
 // Settings and their CRC fit in one page.
@@ -186,7 +195,8 @@ impl Profile {
         p.is_valid().then_some(p)
     }
 
-    /// Extension: `[lighting (13), shift_cpi (u16), 5 × Y CPI (u16; 0 = as X)]`.
+    /// Extension: `[lighting (13), shift_cpi (u16), 5 × Y CPI (u16; 0 = as X),
+    /// 3 × LED phase]`.
     pub fn encode_ext(&self) -> [u8; PROFILE_EXT_LEN] {
         let mut b = [0u8; PROFILE_EXT_LEN];
         b[..PROFILE_LIGHTING_LEN].copy_from_slice(&self.lighting.encode());
@@ -195,12 +205,14 @@ impl Profile {
         for (i, c) in self.cpi_y.iter().enumerate() {
             b[o + 2 + 2 * i..o + 4 + 2 * i].copy_from_slice(&c.to_le_bytes());
         }
+        b[PROFILE_EXT_V1_LEN..].copy_from_slice(&self.lighting.phase);
         b
     }
 
-    /// `self` with the extension from `b`; `None` if invalid.
+    /// `self` with the extension from `b`; `None` if invalid. The shorter
+    /// extension without the LED phases keeps the current ones.
     pub fn with_ext(&self, b: &[u8]) -> Option<Self> {
-        if b.len() != PROFILE_EXT_LEN {
+        if b.len() != PROFILE_EXT_LEN && b.len() != PROFILE_EXT_V1_LEN {
             return None;
         }
         let o = PROFILE_LIGHTING_LEN;
@@ -208,8 +220,13 @@ impl Profile {
         for (i, c) in cpi_y.iter_mut().enumerate() {
             *c = u16::from_le_bytes([b[o + 2 + 2 * i], b[o + 3 + 2 * i]]);
         }
+        let mut lighting = ProfileLighting::decode(&b[..o])?;
+        lighting.phase = match b.get(PROFILE_EXT_V1_LEN..) {
+            Some(p) if !p.is_empty() => [p[0], p[1], p[2]],
+            _ => self.lighting.phase,
+        };
         let p = Profile {
-            lighting: ProfileLighting::decode(&b[..o])?,
+            lighting,
             shift_cpi: u16::from_le_bytes([b[o], b[o + 1]]),
             cpi_y,
             ..*self
@@ -305,11 +322,16 @@ impl Settings {
     }
 
     /// Decodes [`SETTINGS_LEN`] bytes, or the shorter encodings of format
-    /// versions 1 to 4 (defaults for the missing parts).
+    /// versions 1 to 5 (defaults for the missing parts).
     pub fn decode(b: &[u8]) -> Option<Self> {
         if !matches!(
             b.len(),
-            SETTINGS_V1_LEN | SETTINGS_V2_LEN | SETTINGS_V3_LEN | SETTINGS_V4_LEN | SETTINGS_LEN
+            SETTINGS_V1_LEN
+                | SETTINGS_V2_LEN
+                | SETTINGS_V3_LEN
+                | SETTINGS_V4_LEN
+                | SETTINGS_V5_LEN
+                | SETTINGS_LEN
         ) {
             return None;
         }
@@ -333,10 +355,15 @@ impl Settings {
             *p = d.with_base(base)?;
         }
         if b.len() >= SETTINGS_V4_LEN {
+            let ext_len = if b.len() == SETTINGS_LEN {
+                PROFILE_EXT_LEN
+            } else {
+                PROFILE_EXT_V1_LEN
+            };
             let mut o = SETTINGS_V3_LEN;
             for p in s.profiles.iter_mut() {
-                *p = p.with_ext(&b[o..o + PROFILE_EXT_LEN])?;
-                o += PROFILE_EXT_LEN;
+                *p = p.with_ext(&b[o..o + ext_len])?;
+                o += ext_len;
             }
             s.indicators = Indicators::decode(&b[o..o + INDICATORS_LEN])?;
             o += INDICATORS_LEN;
@@ -373,6 +400,7 @@ pub fn decode_page(page: &[u8]) -> Option<(u32, Settings)> {
         2 => SETTINGS_V2_LEN,
         3 => SETTINGS_V3_LEN,
         4 => SETTINGS_V4_LEN,
+        5 => SETTINGS_V5_LEN,
         &FORMAT_VERSION => SETTINGS_LEN,
         _ => return None,
     };
@@ -470,27 +498,67 @@ mod tests {
         b = p.encode_ext();
         b[15..17].copy_from_slice(&825u16.to_le_bytes()); // Y not a step
         assert_eq!(base.with_ext(&b), None);
+        // LED phases; the old, shorter extension keeps them.
+        p.lighting.phase = [1, 2, 3];
+        let b = p.encode_ext();
+        assert_eq!(&b[PROFILE_EXT_V1_LEN..], &[1, 2, 3]);
+        let mut z = p;
+        z.lighting.phase = [0; 3];
+        assert_eq!(z.with_ext(&b), Some(p));
+        let mut q = p;
+        q.shift_cpi = 400;
+        assert_eq!(p.with_ext(&q.encode_ext()[..PROFILE_EXT_V1_LEN]), Some(q));
+    }
+
+    /// `s` in format 5 (profile extensions without the LED phases).
+    fn encode_v5(s: &Settings) -> Vec<u8> {
+        let b = s.encode();
+        let mut v = b[..SETTINGS_V3_LEN].to_vec();
+        for i in 0..NUM_PROFILES {
+            let o = SETTINGS_V3_LEN + i * PROFILE_EXT_LEN;
+            v.extend_from_slice(&b[o..o + PROFILE_EXT_V1_LEN]);
+        }
+        v.extend_from_slice(&b[SETTINGS_V3_LEN + NUM_PROFILES * PROFILE_EXT_LEN..]);
+        assert_eq!(v.len(), SETTINGS_V5_LEN);
+        v
+    }
+
+    fn page(version: u8, body: &[u8]) -> [u8; PAGE_LEN] {
+        let end = HEADER_LEN + body.len();
+        let mut page = [0xffu8; PAGE_LEN];
+        page[..4].copy_from_slice(MAGIC);
+        page[4] = version;
+        page[5..9].copy_from_slice(&4u32.to_le_bytes());
+        page[HEADER_LEN..end].copy_from_slice(body);
+        let crc = crc32(&page[..end]);
+        page[end..end + 4].copy_from_slice(&crc.to_le_bytes());
+        page
     }
 
     #[test]
     fn version_4_pages_load_without_input_flags() {
         let mut s = Settings::default();
         s.input.press_ms = 7;
-        let end = HEADER_LEN + SETTINGS_V4_LEN;
-        let mut page = [0xffu8; PAGE_LEN];
-        page[..4].copy_from_slice(MAGIC);
-        page[4] = 4;
-        page[5..9].copy_from_slice(&4u32.to_le_bytes());
-        page[HEADER_LEN..end].copy_from_slice(&s.encode()[..SETTINGS_V4_LEN]);
-        let crc = crc32(&page[..end]);
-        page[end..end + 4].copy_from_slice(&crc.to_le_bytes());
-        assert_eq!(decode_page(&page), Some((4, s)));
+        assert_eq!(decode_page(&page(4, &encode_v5(&s)[..SETTINGS_V4_LEN])), Some((4, s)));
     }
 
     #[test]
-    fn format_5_round_trips_everything() {
+    fn version_5_pages_load_without_led_phases() {
         let mut s = Settings::default();
         s.input.mech_eager = true;
+        s.profiles[1].lighting.effect = crate::lighting::Effect::Fade;
+        let v5 = encode_v5(&s);
+        assert_eq!(decode_page(&page(5, &v5)), Some((4, s)));
+        s.profiles[1].lighting.phase = [0, 10, 20];
+        let (_, loaded) = decode_page(&page(5, &encode_v5(&s))).unwrap();
+        assert_eq!(loaded.profiles[1].lighting.phase, [0; 3]);
+    }
+
+    #[test]
+    fn format_6_round_trips_everything() {
+        let mut s = Settings::default();
+        s.input.mech_eager = true;
+        s.profiles[0].lighting.phase = [0, 64, 128];
         s.profiles[1].shift_cpi = 300;
         s.profiles[2].cpi_y[1] = 800;
         s.indicators.dpi = false;

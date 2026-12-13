@@ -16,7 +16,7 @@
 //! | 0x07 diagnostics | 26 | get/set | health and error counters ([`Diag`]); set clears the counters |
 //! | 0x08 bootloader | 32 | get | bootloader build, `git describe` text, NUL padded (empty: too old to say) |
 //! | 0x10..=0x12 | 24  | get/set | profile 0..=2 (`settings::Profile::encode`) |
-//! | 0x18..=0x1A | 25  | get/set | profile 0..=2 extension (`settings::Profile::encode_ext`) |
+//! | 0x18..=0x1A | 28  | get/set | profile 0..=2 extension (`settings::Profile::encode_ext`; a 25-byte set without the LED phases keeps them) |
 //! | 0x20 led    | 15  | get/set | mode, effect, period (u16), timeout s, brightness, 3 × RGB |
 //! | 0x21 led idle | 4 | get/set | idle timeout s (u16, 0 = never), wake distance mm, idle brightness (`crate::idle::IdleConfig`) |
 //! | 0x22 indicators | 4 | get/set | DPI indicator, its duration (u16 ms), profile blink (`crate::lighting::Indicators`) |
@@ -37,7 +37,7 @@ use crate::orient::{SensorConfig, CONFIG_LEN as SENSOR_CONFIG_LEN, MAX_ROTATION}
 use crate::paw3399::{CPI_MAX, CPI_MIN, CPI_STEP};
 use crate::sensor_page::{MAX_BYTES as SENSOR_MAX_BYTES, MAX_PAIRS as SENSOR_MAX_PAIRS};
 use crate::settings::{
-    crc32, Settings, MAX_STAGES, NUM_PROFILES, PROFILE_EXT_LEN, PROFILE_LEN,
+    crc32, Settings, MAX_STAGES, NUM_PROFILES, PROFILE_EXT_LEN, PROFILE_EXT_V1_LEN, PROFILE_LEN,
 };
 use crate::wheel_log::{self, WheelLog};
 
@@ -46,7 +46,7 @@ use crate::wheel_log::{self, WheelLog};
 /// extensions, indicators, sensor orientation, input timing. 6: input
 /// report flags byte (eager mechanical debounce), build and diagnostics
 /// reports. 7: bootloader build report.
-pub const PROTOCOL_VERSION: u8 = 7;
+pub const PROTOCOL_VERSION: u8 = 8;
 /// Largest report including its ID byte.
 pub const MAX_REPORT: usize = 1 + wheel_log::REPORT_LEN;
 
@@ -106,7 +106,10 @@ pub mod feature {
     pub const EAGER_DEBOUNCE: u32 = 1 << 15;
     /// Bootloader build report 0x08 (protocol 7).
     pub const BOOTLOADER_INFO: u32 = 1 << 16;
-    pub const ALL: u32 = (1 << 17) - 1;
+    /// Per-LED effect phases in the profile extension and the fade
+    /// effect (protocol 8).
+    pub const LED_PHASE: u32 = 1 << 17;
+    pub const ALL: u32 = (1 << 18) - 1;
 }
 
 /// Flags in byte 0 of the event report: why it was sent.
@@ -576,7 +579,7 @@ impl Ctl {
                 true
             }
             r if (id::PROFILE_EXT..id::PROFILE_EXT + NUM_PROFILES as u8).contains(&r)
-                && body.len() == PROFILE_EXT_LEN =>
+                && (body.len() == PROFILE_EXT_LEN || body.len() == PROFILE_EXT_V1_LEN) =>
             {
                 let p = &mut self.settings.profiles[(r - id::PROFILE_EXT) as usize];
                 let Some(new) = p.with_ext(body) else {
@@ -904,7 +907,7 @@ mod tests {
         assert_eq!(u32::from_le_bytes(r[2..6].try_into().unwrap()), feature::ALL);
         assert_eq!(u16::from_le_bytes([r[8], r[9]]), 50);
         assert_eq!(u16::from_le_bytes([r[10], r[11]]), 20_000);
-        assert_eq!(r[15], 0b1111); // solid, blink, breathe, spectrum
+        assert_eq!(r[15], 0b1_1111); // solid, blink, breathe, spectrum, fade
         assert_eq!(r[16], 0b1111); // 1, 2, 4, 8 ms
         assert_eq!(&r[22..34], &FUNCTION_CODES);
         assert!(r[34..].iter().all(|&b| b == 0xFF));
@@ -938,6 +941,15 @@ mod tests {
         assert_eq!(get(&mut c, id::PROFILE_EXT + 1), ext);
         ext[14..16].copy_from_slice(&10u16.to_le_bytes());
         assert!(!c.set_report(id::PROFILE_EXT + 1, &ext));
+        // LED phases at the end; an older host's shorter set keeps them.
+        ext[14..16].copy_from_slice(&200u16.to_le_bytes());
+        ext[26..29].copy_from_slice(&[0, 0, 128]);
+        assert!(c.set_report(id::PROFILE_EXT + 1, &ext));
+        assert_eq!(c.settings.profiles[1].lighting.phase, [0, 0, 128]);
+        ext[11] = 4; // fade
+        assert!(c.set_report(id::PROFILE_EXT + 1, &ext[..1 + PROFILE_EXT_V1_LEN]));
+        assert_eq!(c.settings.profiles[1].lighting.effect, Effect::Fade);
+        assert_eq!(c.settings.profiles[1].lighting.phase, [0, 0, 128]);
     }
 
     #[test]

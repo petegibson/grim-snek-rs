@@ -45,13 +45,21 @@ changed (report `0x22`, `da2ctl.py indicators`).
 **Lighting.** Each profile's LEDs show its colour at its brightness, or,
 with per-LED colours, one colour each for bottom, logo and wheel. An
 effect animates them: solid, blink (on for the first half of each
-period), breathe (fade up and down once per period) or spectrum (the whole
-colour wheel once per period; colours are ignored). Effect periods are at
-least 100 ms.
+period), breathe (fade up and down once per period), spectrum (the whole
+colour wheel once per period; colours are ignored) or fade (through the
+bottom, logo and wheel colours in turn, once per period). Effect periods
+are at least 100 ms.
+
+Each LED can run behind the others by part of a period, so effects move
+across the LEDs: logo and wheel taking turns, a rainbow spread over them,
+or colours flowing from one to the next (protocol 8).
 
 ```sh
 da2ctl.py profile 1 --zones ff0000 00ff00 0000ff --effect breathe --period 3000
 da2ctl.py profile 2 --effect spectrum --period 8000
+da2ctl.py profile 1 --effect breathe --phase 0 0 180   # logo and wheel take turns
+da2ctl.py profile 2 --effect spectrum --phase 0 120 240
+da2ctl.py profile 3 --zones ff0000 ff00ff 0000ff --effect fade --period 6000 --phase 0 0 120
 da2ctl.py profile 1 --zones off --effect solid  # back to the profile colour
 ```
 
@@ -161,8 +169,8 @@ previous save. Saves from older firmware still load, with defaults for
 what they lack: page format 1 has no wheel settings, format 2 no LED idle
 setting, format 3 no profile extensions, indicators, sensor or input
 settings (the profile lighting then follows the profile colour), format 4
-no input flags. App updates over DFU only erase the sectors the image
-covers and leave settings alone; a DFU mass erase resets them to defaults.
+no input flags, format 5 no LED phases. App updates over DFU, even a mass
+erase, leave settings alone (`boot-and-flash.md`, persistent area).
 
 ## USB
 
@@ -230,7 +238,7 @@ Indices are 0-based on the wire (`da2ctl.py` shows them 1-based).
 | `0x08` bootloader | 32 | get | the bootloader's build (`git describe` text), NUL padded; empty for a bootloader too old to record it. Added in protocol version 7. |
 | `0x07` diagnostics | 26 | get/set | health and error counters since power-up; see below. A set (any 26 bytes) zeroes the counters. Added in protocol version 6. |
 | `0x10`–`0x12` profile 0–2 | 24 | get/set | see below |
-| `0x18`–`0x1A` profile 0–2 extension | 25 | get/set | lighting, DPI shift, Y CPI; see below. Writing `0x10`–`0x12` keeps the extension and vice versa. Added in protocol version 5. |
+| `0x18`–`0x1A` profile 0–2 extension | 28 | get/set | lighting, DPI shift, Y CPI, LED phases; see below. Writing `0x10`–`0x12` keeps the extension and vice versa. Added in protocol version 5 with 25 bytes; the LED phases were added in protocol version 8, and a 25-byte set still works (it keeps the phases). |
 | `0x20` LEDs | 15 | get/set | see below |
 | `0x21` LED idle | 4 | get/set | u16 idle timeout in s (0 = never, the default), wake distance in mm (0 = any motion; default 5), idle brightness 0–255 scaling the LED output (0 = off; default 10). Saved like the profiles. Added in protocol version 4. |
 | `0x22` indicators | 4 | get/set | DPI indicator (0/1, default 1), its duration (u16 ms, default 1500), profile blink (0/1, default 1). Added in protocol version 5. |
@@ -257,23 +265,24 @@ next profile, `0x13` DPI shift (hold; protocol 5), `0x20` macro record
 (hold), `0x21` macro pause/resume. The profile input (offset 23) must be
 `0x12`.
 
-**Profile extension** (25 bytes):
+**Profile extension** (28 bytes):
 
 | Offset | Size | Field |
 |---|---|---|
 | 0 | 1 | flags: bit 0 = use the per-LED colours below instead of the profile colour |
 | 1 | 9 | R, G, B for bottom, logo, wheel |
-| 10 | 1 | effect: 0 solid, 1 blink, 2 breathe, 3 spectrum |
+| 10 | 1 | effect: 0 solid, 1 blink, 2 breathe, 3 spectrum, 4 fade (protocol 8) |
 | 11 | 2 | effect period, ms (100–65535) |
 | 13 | 2 | DPI-shift CPI (50–20000, steps of 50; default 400) |
 | 15 | 10 | 5 × u16 Y CPI per stage: 0 = same as X, otherwise like the CPI field; only the first *count* are checked |
+| 25 | 3 | LED phases, bottom, logo, wheel: how far each runs behind in the effect, in 256ths of its period (default 0; protocol 8) |
 
 **Capabilities** (36 bytes):
 
 | Offset | Size | Field |
 |---|---|---|
 | 0 | 1 | protocol version |
-| 1 | 4 | feature bits: 0 profiles + state, 1 profile extension, 2 host LEDs, 3 LED idle, 4 indicators, 5 wheel log, 6 wheel config, 7 sensor orientation, 8 input timing, 9 sensor init, 10 event reports, 11 separate X/Y CPI, 12 macros, 13 screen-relative Y (sensor flag bit 3), 14 build and diagnostics reports, 15 eager mechanical debounce (input flag bit 0), 16 bootloader build report |
+| 1 | 4 | feature bits: 0 profiles + state, 1 profile extension, 2 host LEDs, 3 LED idle, 4 indicators, 5 wheel log, 6 wheel config, 7 sensor orientation, 8 input timing, 9 sensor init, 10 event reports, 11 separate X/Y CPI, 12 macros, 13 screen-relative Y (sensor flag bit 3), 14 build and diagnostics reports, 15 eager mechanical debounce (input flag bit 0), 16 bootloader build report, 17 LED phases and the fade effect |
 | 5 | 1 | profiles |
 | 6 | 1 | max DPI stages |
 | 7 | 6 | CPI minimum, maximum, step (u16 each) |
@@ -315,7 +324,7 @@ prints them.
 | Offset | Size | Field |
 |---|---|---|
 | 0 | 1 | mode: 0 = firmware controls the LEDs (release), 1 = host colours |
-| 1 | 1 | effect: 0 solid, 1 blink (on for the first half of each period), 2 breathe, 3 spectrum (protocol 5) |
+| 1 | 1 | effect: 0 solid, 1 blink (on for the first half of each period), 2 breathe, 3 spectrum (protocol 5), 4 fade (protocol 8) |
 | 2 | 2 | effect period, ms |
 | 4 | 1 | timeout, s: return control to the firmware this long after the write (0 = never) |
 | 5 | 1 | brightness 0–255 |
