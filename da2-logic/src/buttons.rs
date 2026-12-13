@@ -13,6 +13,8 @@ pub enum Function {
     DpiDown,
     /// Cycle to the next profile.
     Profile,
+    /// Hold for the profile's DPI-shift CPI ("sniper" button).
+    DpiShift,
     /// Hold to record a click macro; release to start looping it. A tap
     /// without clicks stops playback and clears the recording.
     MacroRecord,
@@ -30,6 +32,7 @@ impl Function {
             Function::DpiUp => 0x10,
             Function::DpiDown => 0x11,
             Function::Profile => 0x12,
+            Function::DpiShift => 0x13,
             Function::MacroRecord => 0x20,
             Function::MacroToggle => 0x21,
         }
@@ -43,6 +46,7 @@ impl Function {
             0x10 => Function::DpiUp,
             0x11 => Function::DpiDown,
             0x12 => Function::Profile,
+            0x13 => Function::DpiShift,
             0x20 => Function::MacroRecord,
             0x21 => Function::MacroToggle,
             _ => return None,
@@ -57,6 +61,11 @@ pub const PROFILE_INPUT: usize = 7;
 pub const SIDE_BACK_INPUT: usize = 3;
 /// Input index of the front side button (P0_6).
 pub const SIDE_FORWARD_INPUT: usize = 4;
+
+/// Every function code, for the host capabilities report.
+pub const FUNCTION_CODES: [u8; 12] = [
+    0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x10, 0x11, 0x12, 0x13, 0x20, 0x21,
+];
 
 /// Number of button inputs.
 pub const NUM_INPUTS: usize = 8;
@@ -170,6 +179,11 @@ mod tests {
         }
         assert_eq!(Function::from_code(6), None);
         assert_eq!(Function::from_code(0x22), None);
+        for code in FUNCTION_CODES {
+            assert_eq!(Function::from_code(code).unwrap().code(), code);
+        }
+        let known = (0..=255u8).filter(|&c| Function::from_code(c).is_some()).count();
+        assert_eq!(known, FUNCTION_CODES.len());
     }
 
     #[test]

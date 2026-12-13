@@ -1,8 +1,10 @@
 //! Profiles and their persistent storage format.
 //!
-//! A profile bundles a DPI stage list, a button map and an LED colour. The
-//! same 24-byte profile encoding is used in flash and in the host protocol
-//! (`crate::ctl`, `docs/host-protocol.md`).
+//! A profile bundles a DPI stage list, a button map and its lighting. Its
+//! original 24-byte encoding ([`Profile::encode`]) and the later extension
+//! ([`Profile::encode_ext`]: lighting effect and zones, DPI shift, Y CPI) are
+//! used both in flash and in the host protocol (`crate::ctl`,
+//! `docs/host-protocol.md`).
 //!
 //! Flash layout: a ring of [`STORE_PAGES`] 256-byte pages. Each save writes
 //! the next page with an increasing sequence number; at boot the valid page
@@ -14,6 +16,9 @@ use crate::buttons::{SIDE_BACK_INPUT, SIDE_FORWARD_INPUT};
 use crate::detent::{WheelConfig, CONFIG_LEN as WHEEL_LEN};
 use crate::dpi::Rgb;
 use crate::idle::{IdleConfig, CONFIG_LEN as IDLE_LEN};
+use crate::input::{InputConfig, CONFIG_LEN as INPUT_LEN};
+use crate::lighting::{Indicators, ProfileLighting, INDICATORS_LEN, PROFILE_LIGHTING_LEN};
+use crate::orient::{SensorConfig, CONFIG_LEN as SENSOR_LEN};
 use crate::paw3399::{CPI_MAX, CPI_MIN, CPI_STEP};
 
 pub const NUM_PROFILES: usize = 3;
@@ -24,8 +29,14 @@ pub const PROFILE_LEN: usize = 24;
 const SETTINGS_V1_LEN: usize = 1 + NUM_PROFILES * PROFILE_LEN;
 /// Encoded size of format version 2 settings: version 1 + wheel configuration.
 const SETTINGS_V2_LEN: usize = SETTINGS_V1_LEN + WHEEL_LEN;
-/// Encoded size of [`Settings`]: version 2 + LED idle configuration.
-pub const SETTINGS_LEN: usize = SETTINGS_V2_LEN + IDLE_LEN;
+/// Encoded size of format version 3 settings: version 2 + LED idle.
+const SETTINGS_V3_LEN: usize = SETTINGS_V2_LEN + IDLE_LEN;
+/// Encoded size of one profile extension.
+pub const PROFILE_EXT_LEN: usize = PROFILE_LIGHTING_LEN + 2 + 2 * MAX_STAGES;
+/// Encoded size of [`Settings`]: version 3 + profile extensions,
+/// indicators, sensor orientation and input timing.
+pub const SETTINGS_LEN: usize =
+    SETTINGS_V3_LEN + NUM_PROFILES * PROFILE_EXT_LEN + INDICATORS_LEN + SENSOR_LEN + INPUT_LEN;
 
 /// Flash page size (UM11071: 256-byte page erase / program).
 pub const PAGE_LEN: usize = 256;
@@ -33,11 +44,14 @@ pub const PAGE_LEN: usize = 256;
 pub const STORE_PAGES: usize = 32;
 const MAGIC: &[u8; 4] = b"GSNK";
 /// Version 2 added the wheel configuration, version 3 the LED idle
-/// configuration; older pages still load, with the defaults for what they
-/// lack.
-const FORMAT_VERSION: u8 = 3;
+/// configuration, version 4 the profile extensions, indicators, sensor
+/// orientation and input timing; older pages still load, with the defaults
+/// for what they lack.
+const FORMAT_VERSION: u8 = 4;
 /// magic + version + seq
 const HEADER_LEN: usize = 4 + 1 + 4;
+// Settings and their CRC fit in one page.
+const _: () = assert!(HEADER_LEN + SETTINGS_LEN + 4 <= PAGE_LEN);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Profile {
@@ -51,11 +65,45 @@ pub struct Profile {
     pub stage: u8,
     pub cpi: [u16; MAX_STAGES],
     pub buttons: [Function; NUM_INPUTS],
+    /// Effect and per-LED colours (extension).
+    pub lighting: ProfileLighting,
+    /// CPI while a DPI-shift button is held (extension).
+    pub shift_cpi: u16,
+    /// Y CPI per stage; 0 = same as `cpi` (extension).
+    pub cpi_y: [u16; MAX_STAGES],
+}
+
+fn valid_cpi(c: u16) -> bool {
+    (CPI_MIN..=CPI_MAX).contains(&c) && c.is_multiple_of(CPI_STEP)
 }
 
 impl Profile {
     pub fn current_cpi(&self) -> u16 {
         self.cpi[self.stage as usize]
+    }
+
+    /// X and Y CPI of the current stage.
+    pub fn current_cpi_xy(&self) -> (u16, u16) {
+        let x = self.current_cpi();
+        match self.cpi_y[self.stage as usize] {
+            0 => (x, x),
+            y => (x, y),
+        }
+    }
+
+    /// A profile with the given base settings and default extension.
+    fn with_defaults(colour: Rgb, cpi: [u16; MAX_STAGES], buttons: [Function; NUM_INPUTS]) -> Self {
+        Profile {
+            colour,
+            brightness: 64,
+            stage_count: 4,
+            stage: 1,
+            cpi,
+            buttons,
+            lighting: ProfileLighting::uniform(colour),
+            shift_cpi: 400,
+            cpi_y: [0; MAX_STAGES],
+        }
     }
 
     /// Next stage, stopping at the top. True if it changed.
@@ -87,9 +135,9 @@ impl Profile {
         let n = self.stage_count as usize;
         (1..=MAX_STAGES).contains(&n)
             && self.stage < self.stage_count
-            && self.cpi[..n]
-                .iter()
-                .all(|&c| (CPI_MIN..=CPI_MAX).contains(&c) && c % CPI_STEP == 0)
+            && self.cpi[..n].iter().all(|&c| valid_cpi(c))
+            && self.cpi_y[..n].iter().all(|&c| c == 0 || valid_cpi(c))
+            && valid_cpi(self.shift_cpi)
             && self.buttons[PROFILE_INPUT] == Function::Profile
     }
 
@@ -110,8 +158,9 @@ impl Profile {
         b
     }
 
-    /// Decodes and validates a profile.
-    pub fn decode(b: &[u8]) -> Option<Self> {
+    /// `self` with the base settings from `b` ([`Profile::encode`]),
+    /// keeping the extension; `None` if invalid.
+    pub fn with_base(&self, b: &[u8]) -> Option<Self> {
         if b.len() != PROFILE_LEN {
             return None;
         }
@@ -130,6 +179,38 @@ impl Profile {
             stage: b[5],
             cpi,
             buttons,
+            ..*self
+        };
+        p.is_valid().then_some(p)
+    }
+
+    /// Extension: `[lighting (13), shift_cpi (u16), 5 × Y CPI (u16; 0 = as X)]`.
+    pub fn encode_ext(&self) -> [u8; PROFILE_EXT_LEN] {
+        let mut b = [0u8; PROFILE_EXT_LEN];
+        b[..PROFILE_LIGHTING_LEN].copy_from_slice(&self.lighting.encode());
+        let o = PROFILE_LIGHTING_LEN;
+        b[o..o + 2].copy_from_slice(&self.shift_cpi.to_le_bytes());
+        for (i, c) in self.cpi_y.iter().enumerate() {
+            b[o + 2 + 2 * i..o + 4 + 2 * i].copy_from_slice(&c.to_le_bytes());
+        }
+        b
+    }
+
+    /// `self` with the extension from `b`; `None` if invalid.
+    pub fn with_ext(&self, b: &[u8]) -> Option<Self> {
+        if b.len() != PROFILE_EXT_LEN {
+            return None;
+        }
+        let o = PROFILE_LIGHTING_LEN;
+        let mut cpi_y = [0u16; MAX_STAGES];
+        for (i, c) in cpi_y.iter_mut().enumerate() {
+            *c = u16::from_le_bytes([b[o + 2 + 2 * i], b[o + 3 + 2 * i]]);
+        }
+        let p = Profile {
+            lighting: ProfileLighting::decode(&b[..o])?,
+            shift_cpi: u16::from_le_bytes([b[o], b[o + 1]]),
+            cpi_y,
+            ..*self
         };
         p.is_valid().then_some(p)
     }
@@ -143,6 +224,11 @@ pub struct Settings {
     pub wheel: WheelConfig,
     /// LED idle timeout; device-wide.
     pub idle: IdleConfig,
+    pub indicators: Indicators,
+    /// Sensor orientation and rotation; device-wide.
+    pub sensor: SensorConfig,
+    /// Report rate and debounce; device-wide.
+    pub input: InputConfig,
 }
 
 impl Default for Settings {
@@ -154,35 +240,29 @@ impl Default for Settings {
             active: 0,
             profiles: [
                 // 1: desktop
-                Profile {
-                    colour: Rgb::new(0, 255, 0),
-                    brightness: 64,
-                    stage_count: 4,
-                    stage: 1,
-                    cpi: [800, 1600, 3200, 6400, 6400],
-                    buttons: DEFAULT_MAP,
-                },
+                Profile::with_defaults(
+                    Rgb::new(0, 255, 0),
+                    [800, 1600, 3200, 6400, 6400],
+                    DEFAULT_MAP,
+                ),
                 // 2: gaming (lower stages)
-                Profile {
-                    colour: Rgb::new(255, 0, 0),
-                    brightness: 64,
-                    stage_count: 4,
-                    stage: 1,
-                    cpi: [400, 800, 1600, 3200, 3200],
-                    buttons: DEFAULT_MAP,
-                },
+                Profile::with_defaults(
+                    Rgb::new(255, 0, 0),
+                    [400, 800, 1600, 3200, 3200],
+                    DEFAULT_MAP,
+                ),
                 // 3: macro (rear side = record, front side = pause/resume)
-                Profile {
-                    colour: Rgb::new(255, 96, 0),
-                    brightness: 64,
-                    stage_count: 4,
-                    stage: 1,
-                    cpi: [800, 1600, 3200, 6400, 6400],
-                    buttons: macro_buttons,
-                },
+                Profile::with_defaults(
+                    Rgb::new(255, 96, 0),
+                    [800, 1600, 3200, 6400, 6400],
+                    macro_buttons,
+                ),
             ],
             wheel: WheelConfig::default(),
             idle: IdleConfig::default(),
+            indicators: Indicators::default(),
+            sensor: SensorConfig::default(),
+            input: InputConfig::default(),
         }
     }
 }
@@ -208,36 +288,65 @@ impl Settings {
             b[1 + i * PROFILE_LEN..1 + (i + 1) * PROFILE_LEN].copy_from_slice(&p.encode());
         }
         b[SETTINGS_V1_LEN..SETTINGS_V2_LEN].copy_from_slice(&self.wheel.encode());
-        b[SETTINGS_V2_LEN..].copy_from_slice(&self.idle.encode());
+        b[SETTINGS_V2_LEN..SETTINGS_V3_LEN].copy_from_slice(&self.idle.encode());
+        let mut o = SETTINGS_V3_LEN;
+        for p in &self.profiles {
+            b[o..o + PROFILE_EXT_LEN].copy_from_slice(&p.encode_ext());
+            o += PROFILE_EXT_LEN;
+        }
+        b[o..o + INDICATORS_LEN].copy_from_slice(&self.indicators.encode());
+        o += INDICATORS_LEN;
+        b[o..o + SENSOR_LEN].copy_from_slice(&self.sensor.encode());
+        o += SENSOR_LEN;
+        b[o..o + INPUT_LEN].copy_from_slice(&self.input.encode());
         b
     }
 
     /// Decodes [`SETTINGS_LEN`] bytes, or the shorter encodings of format
-    /// versions 1 and 2 (defaults for the missing parts).
+    /// versions 1 to 3 (defaults for the missing parts).
     pub fn decode(b: &[u8]) -> Option<Self> {
-        if !matches!(b.len(), SETTINGS_V1_LEN | SETTINGS_V2_LEN | SETTINGS_LEN) {
+        if !matches!(
+            b.len(),
+            SETTINGS_V1_LEN | SETTINGS_V2_LEN | SETTINGS_V3_LEN | SETTINGS_LEN
+        ) {
             return None;
         }
         let wheel = match b.get(SETTINGS_V1_LEN..SETTINGS_V2_LEN) {
             Some(w) => WheelConfig::decode(w)?,
             None => WheelConfig::default(),
         };
-        let idle = match b.get(SETTINGS_V2_LEN..SETTINGS_LEN) {
+        let idle = match b.get(SETTINGS_V2_LEN..SETTINGS_V3_LEN) {
             Some(i) => IdleConfig::decode(i)?,
             None => IdleConfig::default(),
         };
         if b[0] as usize >= NUM_PROFILES {
             return None;
         }
-        let mut profiles = Settings::default().profiles;
-        for (i, p) in profiles.iter_mut().enumerate() {
-            *p = Profile::decode(&b[1 + i * PROFILE_LEN..1 + (i + 1) * PROFILE_LEN])?;
+        let mut s = Settings::default();
+        for (i, p) in s.profiles.iter_mut().enumerate() {
+            let base = &b[1 + i * PROFILE_LEN..1 + (i + 1) * PROFILE_LEN];
+            // Older formats: the default lighting follows the stored colour.
+            let mut d = *p;
+            d.lighting = ProfileLighting::uniform(Rgb::new(base[0], base[1], base[2]));
+            *p = d.with_base(base)?;
+        }
+        if b.len() == SETTINGS_LEN {
+            let mut o = SETTINGS_V3_LEN;
+            for p in s.profiles.iter_mut() {
+                *p = p.with_ext(&b[o..o + PROFILE_EXT_LEN])?;
+                o += PROFILE_EXT_LEN;
+            }
+            s.indicators = Indicators::decode(&b[o..o + INDICATORS_LEN])?;
+            o += INDICATORS_LEN;
+            s.sensor = SensorConfig::decode(&b[o..o + SENSOR_LEN])?;
+            o += SENSOR_LEN;
+            s.input = InputConfig::decode(&b[o..o + INPUT_LEN])?;
         }
         Some(Settings {
             active: b[0],
-            profiles,
             wheel,
             idle,
+            ..s
         })
     }
 }
@@ -260,6 +369,7 @@ pub fn decode_page(page: &[u8]) -> Option<(u32, Settings)> {
     let len = match page.get(4)? {
         1 => SETTINGS_V1_LEN,
         2 => SETTINGS_V2_LEN,
+        3 => SETTINGS_V3_LEN,
         &FORMAT_VERSION => SETTINGS_LEN,
         _ => return None,
     };
@@ -321,19 +431,72 @@ mod tests {
         let p = Settings::default().profiles[0];
         let mut b = p.encode();
         b[4] = 0; // no stages
-        assert_eq!(Profile::decode(&b), None);
+        assert_eq!(p.with_base(&b), None);
         let mut b = p.encode();
         b[5] = 4; // stage beyond count
-        assert_eq!(Profile::decode(&b), None);
+        assert_eq!(p.with_base(&b), None);
         let mut b = p.encode();
         b[6..8].copy_from_slice(&825u16.to_le_bytes()); // not a multiple of 50
-        assert_eq!(Profile::decode(&b), None);
+        assert_eq!(p.with_base(&b), None);
         let mut b = p.encode();
         b[16 + PROFILE_INPUT] = Function::Hid(1).code(); // profile button remapped
-        assert_eq!(Profile::decode(&b), None);
+        assert_eq!(p.with_base(&b), None);
         let mut b = p.encode();
         b[16] = 0x99; // unknown function
-        assert_eq!(Profile::decode(&b), None);
+        assert_eq!(p.with_base(&b), None);
+    }
+
+    #[test]
+    fn extension_round_trips_and_is_validated() {
+        use crate::lighting::Effect;
+        let mut p = Settings::default().profiles[0];
+        p.lighting.per_zone = true;
+        p.lighting.effect = Effect::Breathe;
+        p.shift_cpi = 250;
+        p.cpi_y = [400, 0, 1600, 0, 0];
+        let base = Settings::default().profiles[0];
+        assert_eq!(base.with_ext(&p.encode_ext()), Some(p));
+        // The base encoding keeps the extension.
+        assert_eq!(p.with_base(&base.encode()), Some(p));
+        assert_eq!(p.current_cpi_xy(), (1600, 1600));
+        p.stage = 0;
+        assert_eq!(p.current_cpi_xy(), (800, 400));
+        let mut b = p.encode_ext();
+        b[13..15].copy_from_slice(&30u16.to_le_bytes()); // shift below 50
+        assert_eq!(base.with_ext(&b), None);
+        b = p.encode_ext();
+        b[15..17].copy_from_slice(&825u16.to_le_bytes()); // Y not a step
+        assert_eq!(base.with_ext(&b), None);
+    }
+
+    #[test]
+    fn format_4_round_trips_everything() {
+        let mut s = Settings::default();
+        s.profiles[1].shift_cpi = 300;
+        s.profiles[2].cpi_y[1] = 800;
+        s.indicators.dpi = false;
+        s.sensor.rotation_deg = -12;
+        s.input.poll_ms = 4;
+        assert_eq!(decode_page(&encode_page(9, &s)), Some((9, s)));
+    }
+
+    #[test]
+    fn version_3_pages_load_with_default_extensions() {
+        let mut s = Settings::default();
+        s.profiles[0].colour = Rgb::new(1, 2, 3);
+        s.idle.timeout_s = 99;
+        let end = HEADER_LEN + SETTINGS_V3_LEN;
+        let mut page = [0xffu8; PAGE_LEN];
+        page[..4].copy_from_slice(MAGIC);
+        page[4] = 3;
+        page[5..9].copy_from_slice(&4u32.to_le_bytes());
+        page[HEADER_LEN..end].copy_from_slice(&s.encode()[..SETTINGS_V3_LEN]);
+        let crc = crc32(&page[..end]);
+        page[end..end + 4].copy_from_slice(&crc.to_le_bytes());
+        let (_, loaded) = decode_page(&page).unwrap();
+        assert_eq!(loaded.idle.timeout_s, 99);
+        assert_eq!(loaded.profiles[0].lighting, ProfileLighting::uniform(Rgb::new(1, 2, 3)));
+        assert_eq!(loaded.input, InputConfig::default());
     }
 
     #[test]

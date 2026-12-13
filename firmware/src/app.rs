@@ -4,7 +4,9 @@
 //! * `UsbDevice::poll` on every pass (mouse HID, DFU runtime, control HID);
 //! * wheel sampled every `WHEEL_SAMPLE_US`;
 //! * every 1 ms: host requests, buttons (debounced), profile/DPI/macro
-//!   actions, sensor Motion_Burst and one HID report if anything changed;
+//!   actions, sensor Motion_Burst (oriented, `da2_logic::orient`), an event
+//!   report on the control interface if state or settings changed, and one
+//!   HID report if anything changed and the report interval has passed;
 //! * every `LED_FRAME_MS`: LED colours, faded after the idle timeout
 //!   (`da2_logic::idle`); settings saved `SAVE_DELAY_MS`
 //!   after the last change.
@@ -22,7 +24,7 @@ use usbd_hid::hid_class::{
 };
 
 use da2_logic::buttons::{self, Function};
-use da2_logic::ctl::{self, Command, Ctl, SensorInitOp, SensorInitStatus};
+use da2_logic::ctl::{self, event, Command, Ctl, SensorInitOp, SensorInitStatus};
 use da2_logic::debounce::DebounceBank;
 use da2_logic::detent::DetentDecoder;
 use da2_logic::dpi::Rgb;
@@ -32,6 +34,7 @@ use da2_logic::is31fl3206::{self, Is31fl3206};
 use da2_logic::lighting::{Frame, Lighting, NUM_ZONES};
 use da2_logic::macro_rec::Macro;
 use da2_logic::motion::MotionAccumulator;
+use da2_logic::orient::Orientation;
 use da2_logic::paw3399::Paw3399;
 use da2_logic::settings::Settings;
 
@@ -115,14 +118,9 @@ fn main() -> ! {
             }
         },
     };
-    macro_rules! apply_cpi {
-        ($cpi:expr) => {
-            if sensor_ok && config::SENSOR_APPLY_CPI {
-                let _ = sensor.set_cpi($cpi);
-            }
-        };
-    }
-    apply_cpi!(settings.profile().current_cpi());
+    // CPI last written to the sensor (its own X, Y axes); set every tick
+    // from the profile, stage, DPI shift and orientation.
+    let mut applied_cpi: Option<(u16, u16)> = None;
 
     // --- USB
     clocks::enable_usb_clock();
@@ -161,7 +159,14 @@ fn main() -> ! {
         .build();
 
     // --- Input and output state
-    let mut debounce = DebounceBank::new(config::DEBOUNCE);
+    let mut input_cfg = ctl.ctl.settings.input;
+    let mut debounce = DebounceBank::new(input_cfg.debounce_modes());
+    let mut orient = Orientation::new(ctl.ctl.settings.sensor);
+    let mut last_report: u32 = 0;
+    // What the last event report covered, and the reasons still to send.
+    let mut event_state = ctl.ctl.event_report(0);
+    let mut event_settings = ctl.ctl.settings;
+    let mut event_flags: u8 = 0;
     let (a, b) = board::sample_wheel();
     let mut wheel_ab = (u8::from(a) << 1) | u8::from(b);
     let new_wheel = |a: bool, b: bool, cfg| {
@@ -280,6 +285,13 @@ fn main() -> ! {
             wheel = new_wheel(a, b, wheel_cfg);
             defmt::info!("wheel config {}", wheel_cfg.encode());
         }
+        if ctl.ctl.settings.input != input_cfg {
+            input_cfg = ctl.ctl.settings.input;
+            debounce.set_modes(input_cfg.debounce_modes());
+        }
+        if ctl.ctl.settings.sensor != orient.config() {
+            orient = Orientation::new(ctl.ctl.settings.sensor);
+        }
 
         // --- Buttons
         // P0_1 must be low to sample the optical switches on this board.
@@ -301,7 +313,10 @@ fn main() -> ! {
                 let p = ctl.ctl.settings.profile_mut();
                 if (act.dpi_up && p.stage_up()) | (act.dpi_down && p.stage_down()) {
                     defmt::info!("DPI stage {} = {} CPI", p.stage, p.current_cpi());
-                    lighting.flash_dpi(ms, p.stage, p.stage_count);
+                    let (stage, count) = (p.stage, p.stage_count);
+                    if ctl.ctl.settings.indicators.dpi {
+                        lighting.flash_dpi(ms, stage, count);
+                    }
                     settings_changed = true;
                 }
                 if act.macro_toggle {
@@ -313,11 +328,31 @@ fn main() -> ! {
         if profile_changed {
             defmt::info!("profile {}", ctl.ctl.settings.active);
             macro_rec.pause();
-            lighting.flash_profile(ms);
+            if ctl.ctl.settings.indicators.profile_blink {
+                lighting.flash_profile(ms);
+            }
         }
         if settings_changed || profile_changed {
-            apply_cpi!(ctl.ctl.settings.profile().current_cpi());
             dirty_since = Some(ms);
+        }
+
+        // --- CPI (stage, DPI shift, X/Y)
+        let p = ctl.ctl.settings.profile();
+        let dpi_shift = buttons::held(&p.buttons, pressed, Function::DpiShift);
+        ctl.ctl.dpi_shift = dpi_shift;
+        let (cx, cy) = if dpi_shift {
+            (p.shift_cpi, p.shift_cpi)
+        } else {
+            p.current_cpi_xy()
+        };
+        // Profile X/Y are pointer axes; the sensor's are swapped with them.
+        let want = if ctl.ctl.settings.sensor.swap_xy {
+            (cy, cx)
+        } else {
+            (cx, cy)
+        };
+        if sensor_ok && config::SENSOR_APPLY_CPI && applied_cpi != Some(want) {
+            applied_cpi = sensor.set_cpi_xy(want.0, want.1).is_ok().then_some(want);
         }
 
         // --- Macro
@@ -336,6 +371,7 @@ fn main() -> ! {
             macro_rec.pause();
         }
         let hid_buttons = live | macro_rec.output(ms);
+        ctl.ctl.macro_state = macro_rec.state();
 
         // --- LEDs
         if ms.is_multiple_of(config::LED_FRAME_MS) {
@@ -344,13 +380,14 @@ fn main() -> ! {
             let frame = Frame {
                 colour: p.colour,
                 brightness: p.brightness,
+                lighting: p.lighting,
+                indicators: ctl.ctl.settings.indicators,
                 macro_state: macro_rec.state(),
                 suspended,
                 sensor_missing: !sensor_ok,
                 idle_level,
             };
             let colours = lighting.render(ms, &frame);
-            ctl.ctl.macro_state = macro_rec.state();
             ctl.ctl.host_led = lighting.host();
             if leds_ok && colours != shown {
                 leds_ok = leds.set_zone_colours(&colours).is_ok();
@@ -374,19 +411,30 @@ fn main() -> ! {
         // --- Sensor
         if sensor_ok {
             if let Ok(burst) = sensor.read_burst() {
-                let (mut dx, mut dy) = burst.deltas();
-                if config::SENSOR_SWAP_XY {
-                    core::mem::swap(&mut dx, &mut dy);
-                }
-                if config::SENSOR_INVERT_X {
-                    dx = dx.saturating_neg();
-                }
-                if config::SENSOR_INVERT_Y {
-                    dy = dy.saturating_neg();
-                }
+                let (sx, sy) = burst.deltas();
+                let (dx, dy) = orient.apply(sx, sy);
                 motion.add_motion(dx, dy);
                 let s = &ctl.ctl.settings;
-                idle.motion(ms, dx, dy, s.idle.wake_counts(s.profile().current_cpi()));
+                idle.motion(ms, dx, dy, s.idle.wake_counts(want.0.max(want.1)));
+            }
+        }
+
+        // --- Event report (control interface)
+        let state_now = ctl.ctl.event_report(0);
+        if state_now[2..] != event_state[2..] {
+            event_flags |= event::STATE;
+            event_state = state_now;
+        }
+        if ctl.ctl.settings != event_settings {
+            event_flags |= event::SETTINGS;
+            event_settings = ctl.ctl.settings;
+        }
+        if !configured {
+            event_flags = 0;
+        } else if event_flags != 0 {
+            // Retried every tick until the host reads the previous one.
+            if ctl.send_event(&ctl.ctl.event_report(event_flags)).is_ok() {
+                event_flags = 0;
             }
         }
 
@@ -398,6 +446,9 @@ fn main() -> ! {
         }
         if motion.is_empty() && hid_buttons == sent_buttons {
             continue;
+        }
+        if ms.wrapping_sub(last_report) < u32::from(input_cfg.poll_ms) {
+            continue; // report rate limit: keep accumulating
         }
         let boot = matches!(hid.get_protocol_mode(), Ok(HidProtocolMode::Boot));
         let (x, y, w) = if boot {
@@ -426,6 +477,7 @@ fn main() -> ! {
                     motion.commit(0, 0, rest);
                 }
                 sent_buttons = hid_buttons;
+                last_report = ms;
             }
             Err(UsbError::WouldBlock) => {} // keep accumulating
             Err(_) => {}

@@ -1,12 +1,15 @@
 //! What the three LEDs show, from highest to lowest priority:
 //!
 //! 1. host suspended: off;
-//! 2. profile switch: all LEDs blink the new profile's colour three times;
-//! 3. DPI change: the wheel shows the stage for [`DPI_FLASH_MS`], blue for the
-//!    lowest stage fading to white for the highest (other LEDs unchanged);
+//! 2. profile switch: all LEDs blink the new profile's colour three times
+//!    (unless turned off in [`Indicators`]);
+//! 3. DPI change: the wheel shows the stage for [`Indicators::dpi_ms`], blue
+//!    for the lowest stage fading to white for the highest (other LEDs
+//!    unchanged; can be turned off);
 //! 4. macro: all LEDs pulse red while recording, faint green while playing;
 //! 5. host control (`crate::ctl`), until released or timed out;
-//! 6. the profile's colour at its brightness.
+//! 6. the profile's lighting ([`ProfileLighting`]): its colour, or one colour
+//!    per LED, with an effect, at the profile's brightness.
 //!
 //! Everything above 1 is then scaled by the idle level (`crate::idle`):
 //! after the idle timeout the LEDs fade down to the idle brightness.
@@ -25,7 +28,16 @@ pub const NUM_ZONES: usize = 3;
 pub const LOGO_ZONE: usize = 1;
 pub const WHEEL_ZONE: usize = 2;
 const SENSOR_WARN_PERIOD_MS: u32 = 1000;
-pub const DPI_FLASH_MS: u32 = 1500;
+/// Default for [`Indicators::dpi_ms`].
+pub const DPI_FLASH_MS: u16 = 1500;
+/// Encoded size of [`Indicators`].
+pub const INDICATORS_LEN: usize = 4;
+/// Encoded size of [`ProfileLighting`].
+pub const PROFILE_LIGHTING_LEN: usize = 13;
+/// Shortest period for a profile's effect (no strobing).
+pub const MIN_EFFECT_PERIOD_MS: u16 = 100;
+/// Bit per [`Effect`] code, for the host capabilities report.
+pub const EFFECTS_MASK: u8 = 0b1111;
 const PROFILE_BLINK_MS: u32 = 120;
 const PROFILE_BLINKS: u32 = 3;
 const RECORD_PERIOD_MS: u32 = 800;
@@ -44,6 +56,9 @@ pub enum Effect {
     Blink = 1,
     /// Fades up and down once per period.
     Breathe = 2,
+    /// Cycles through the colour wheel once per period (zone colours are
+    /// ignored).
+    Spectrum = 3,
 }
 
 impl Effect {
@@ -52,6 +67,7 @@ impl Effect {
             0 => Effect::Solid,
             1 => Effect::Blink,
             2 => Effect::Breathe,
+            3 => Effect::Spectrum,
             _ => return None,
         })
     }
@@ -69,11 +85,110 @@ pub struct HostLed {
     pub timeout_s: u8,
 }
 
+/// Device-wide indicator settings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Indicators {
+    /// Show the DPI stage on the wheel LED after a change.
+    pub dpi: bool,
+    /// How long the DPI stage shows (ms).
+    pub dpi_ms: u16,
+    /// Blink the new profile's colour after a profile switch.
+    pub profile_blink: bool,
+}
+
+impl Default for Indicators {
+    fn default() -> Self {
+        Self {
+            dpi: true,
+            dpi_ms: DPI_FLASH_MS,
+            profile_blink: true,
+        }
+    }
+}
+
+impl Indicators {
+    /// `[dpi (0/1), dpi_ms (u16 LE), profile_blink (0/1)]`.
+    pub fn encode(&self) -> [u8; INDICATORS_LEN] {
+        let ms = self.dpi_ms.to_le_bytes();
+        [self.dpi as u8, ms[0], ms[1], self.profile_blink as u8]
+    }
+
+    pub fn decode(b: &[u8]) -> Option<Self> {
+        if b.len() != INDICATORS_LEN || b[0] > 1 || b[3] > 1 {
+            return None;
+        }
+        Some(Self {
+            dpi: b[0] == 1,
+            dpi_ms: u16::from_le_bytes([b[1], b[2]]),
+            profile_blink: b[3] == 1,
+        })
+    }
+}
+
+/// A profile's own lighting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProfileLighting {
+    /// Use `zones` instead of the profile colour on every LED.
+    pub per_zone: bool,
+    /// Bottom, logo, wheel.
+    pub zones: [Rgb; NUM_ZONES],
+    pub effect: Effect,
+    /// Effect period (ms), ≥ [`MIN_EFFECT_PERIOD_MS`].
+    pub period_ms: u16,
+}
+
+impl ProfileLighting {
+    /// The profile colour on every LED, no effect.
+    pub const fn uniform(colour: Rgb) -> Self {
+        Self {
+            per_zone: false,
+            zones: [colour; NUM_ZONES],
+            effect: Effect::Solid,
+            period_ms: 4000,
+        }
+    }
+
+    /// `[flags (bit 0 per_zone), 3 × RGB, effect, period_ms (u16 LE)]`.
+    pub fn encode(&self) -> [u8; PROFILE_LIGHTING_LEN] {
+        let mut b = [0u8; PROFILE_LIGHTING_LEN];
+        b[0] = self.per_zone as u8;
+        for (i, c) in self.zones.iter().enumerate() {
+            b[1 + 3 * i..4 + 3 * i].copy_from_slice(&[c.r, c.g, c.b]);
+        }
+        b[10] = self.effect as u8;
+        b[11..13].copy_from_slice(&self.period_ms.to_le_bytes());
+        b
+    }
+
+    pub fn decode(b: &[u8]) -> Option<Self> {
+        if b.len() != PROFILE_LIGHTING_LEN || b[0] > 1 {
+            return None;
+        }
+        let mut zones = [Rgb::new(0, 0, 0); NUM_ZONES];
+        for (i, z) in zones.iter_mut().enumerate() {
+            *z = Rgb::new(b[1 + 3 * i], b[2 + 3 * i], b[3 + 3 * i]);
+        }
+        let period_ms = u16::from_le_bytes([b[11], b[12]]);
+        if period_ms < MIN_EFFECT_PERIOD_MS {
+            return None;
+        }
+        Some(Self {
+            per_zone: b[0] == 1,
+            zones,
+            effect: Effect::from_code(b[10])?,
+            period_ms,
+        })
+    }
+}
+
 /// Everything the profile/macro side contributes to a frame.
 #[derive(Clone, Copy, Debug)]
 pub struct Frame {
+    /// Profile colour (also blinked on a profile switch).
     pub colour: Rgb,
     pub brightness: u8,
+    pub lighting: ProfileLighting,
+    pub indicators: Indicators,
     pub macro_state: MacroState,
     pub suspended: bool,
     /// The sensor is not running for lack of its power-up script.
@@ -112,6 +227,40 @@ fn scaled(c: Rgb, b: u8) -> Rgb {
     Rgb::new(scale(c.r, b), scale(c.g, b), scale(c.b, b))
 }
 
+/// Fully saturated colour at hue `h` (0..1536 = one turn).
+fn hue(h: u32) -> Rgb {
+    let x = (h % 256) as u8;
+    match (h % 1536) / 256 {
+        0 => Rgb::new(255, x, 0),
+        1 => Rgb::new(255 - x, 255, 0),
+        2 => Rgb::new(0, 255, x),
+        3 => Rgb::new(0, 255 - x, 255),
+        4 => Rgb::new(x, 0, 255),
+        _ => Rgb::new(255, 0, 255 - x),
+    }
+}
+
+/// `zones` with `effect` at time `t` into it, at `brightness`.
+fn animate(
+    effect: Effect,
+    period_ms: u16,
+    t: u32,
+    zones: [Rgb; NUM_ZONES],
+    brightness: u8,
+) -> [Rgb; NUM_ZONES] {
+    let period = u32::from(period_ms).max(2);
+    match effect {
+        Effect::Solid => zones.map(|c| scaled(c, brightness)),
+        Effect::Blink if t % period < period / 2 => zones.map(|c| scaled(c, brightness)),
+        Effect::Blink => [Rgb::new(0, 0, 0); NUM_ZONES],
+        Effect::Breathe => {
+            let b = scale(brightness, triangle(t, period));
+            zones.map(|c| scaled(c, b))
+        }
+        Effect::Spectrum => [scaled(hue(t % period * 1536 / period), brightness); NUM_ZONES],
+    }
+}
+
 impl Lighting {
     pub fn new() -> Self {
         Self::default()
@@ -144,10 +293,9 @@ impl Lighting {
                 self.host = None;
             }
         }
-        if self
-            .dpi
-            .is_some_and(|(_, at)| now.wrapping_sub(at) >= DPI_FLASH_MS)
-        {
+        if self.dpi.is_some_and(|(_, at)| {
+            !f.indicators.dpi || now.wrapping_sub(at) >= u32::from(f.indicators.dpi_ms)
+        }) {
             self.dpi = None;
         }
         if self
@@ -177,18 +325,22 @@ impl Lighting {
                 [Rgb::new(0, g, 0); NUM_ZONES]
             }
             MacroState::Empty | MacroState::Paused => match self.host {
-                Some((l, at)) => {
-                    let period = u32::from(l.period_ms).max(2);
-                    let level = match l.effect {
-                        Effect::Solid => 255,
-                        Effect::Blink if now.wrapping_sub(at) % period < period / 2 => 255,
-                        Effect::Blink => 0,
-                        Effect::Breathe => triangle(now.wrapping_sub(at), period),
+                Some((l, at)) => animate(
+                    l.effect,
+                    l.period_ms,
+                    now.wrapping_sub(at),
+                    l.zones,
+                    l.brightness,
+                ),
+                None => {
+                    let p = &f.lighting;
+                    let zones = if p.per_zone {
+                        p.zones
+                    } else {
+                        [f.colour; NUM_ZONES]
                     };
-                    let b = scale(l.brightness, level);
-                    l.zones.map(|c| scaled(c, b))
+                    animate(p.effect, p.period_ms, now, zones, f.brightness)
                 }
-                None => [scaled(f.colour, f.brightness); NUM_ZONES],
             },
         };
         if f.sensor_missing {
@@ -217,6 +369,8 @@ mod tests {
         Frame {
             colour: Rgb::new(0, 255, 0),
             brightness: 255,
+            lighting: ProfileLighting::uniform(Rgb::new(0, 255, 0)),
+            indicators: Indicators::default(),
             macro_state: MacroState::Empty,
             suspended: false,
             sensor_missing: false,
@@ -242,7 +396,7 @@ mod tests {
         assert_eq!(out[0], Rgb::new(0, 255, 0));
         assert_eq!(out[WHEEL_ZONE], Rgb::new(255, 255, 255));
         assert_eq!(
-            l.render(100 + DPI_FLASH_MS, &f)[WHEEL_ZONE],
+            l.render(100 + u32::from(DPI_FLASH_MS), &f)[WHEEL_ZONE],
             Rgb::new(0, 255, 0)
         );
     }
@@ -292,6 +446,62 @@ mod tests {
         // Timed out: back to the profile colour.
         assert_eq!(l.render(3000, &f)[0], Rgb::new(0, 255, 0));
         assert_eq!(l.host(), None);
+    }
+
+    #[test]
+    fn profile_lighting_per_zone_and_effects() {
+        let mut l = Lighting::new();
+        let mut f = frame();
+        let zones = [Rgb::new(255, 0, 0), Rgb::new(0, 255, 0), Rgb::new(0, 0, 255)];
+        f.lighting = ProfileLighting {
+            per_zone: true,
+            zones,
+            effect: Effect::Solid,
+            period_ms: 1000,
+        };
+        assert_eq!(l.render(0, &f), zones);
+        f.lighting.effect = Effect::Breathe;
+        assert_eq!(l.render(0, &f), [Rgb::new(0, 0, 0); 3]);
+        assert_eq!(l.render(500, &f), zones);
+        f.lighting.effect = Effect::Spectrum;
+        assert_eq!(l.render(0, &f), [Rgb::new(255, 0, 0); 3]);
+        assert_eq!(l.render(1000 / 3, &f)[0], Rgb::new(0, 255, 0));
+        f.lighting.effect = Effect::Blink;
+        assert_eq!(l.render(600, &f), [Rgb::new(0, 0, 0); 3]);
+    }
+
+    #[test]
+    fn lighting_and_indicators_encoding() {
+        let p = ProfileLighting {
+            per_zone: true,
+            zones: [Rgb::new(1, 2, 3), Rgb::new(4, 5, 6), Rgb::new(7, 8, 9)],
+            effect: Effect::Spectrum,
+            period_ms: 3000,
+        };
+        assert_eq!(ProfileLighting::decode(&p.encode()), Some(p));
+        let mut b = p.encode();
+        b[11..13].copy_from_slice(&50u16.to_le_bytes());
+        assert_eq!(ProfileLighting::decode(&b), None);
+        b = p.encode();
+        b[10] = 4;
+        assert_eq!(ProfileLighting::decode(&b), None);
+        let i = Indicators::default();
+        assert_eq!(i.encode(), [1, 0xDC, 0x05, 1]);
+        assert_eq!(Indicators::decode(&i.encode()), Some(i));
+        assert_eq!(Indicators::decode(&[2, 0, 0, 1]), None);
+    }
+
+    #[test]
+    fn dpi_indicator_can_be_turned_off_and_shortened() {
+        let mut l = Lighting::new();
+        let mut f = frame();
+        f.indicators.dpi_ms = 300;
+        l.flash_dpi(0, 3, 4);
+        assert_eq!(l.render(299, &f)[WHEEL_ZONE], Rgb::new(255, 255, 255));
+        assert_eq!(l.render(300, &f)[WHEEL_ZONE], Rgb::new(0, 255, 0));
+        l.flash_dpi(400, 3, 4);
+        f.indicators.dpi = false;
+        assert_eq!(l.render(410, &f)[WHEEL_ZONE], Rgb::new(0, 255, 0));
     }
 
     #[test]

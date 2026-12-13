@@ -2,7 +2,7 @@
 //!
 //! A minimal HID class: feature reports over the control pipe, answered
 //! immediately (GET_REPORT needs that; usbd-hid does not support it). The
-//! interrupt IN endpoint is required by the HID spec but never used.
+//! interrupt IN endpoint carries the event report (`da2_logic::ctl::event`).
 
 use da2_logic::ctl::{Ctl, MAX_REPORT, REPORT_DESCRIPTOR};
 use usb_device::class_prelude::*;
@@ -26,9 +26,15 @@ impl<'a, B: UsbBus> CtlHid<'a, B> {
     pub fn new(alloc: &'a UsbBusAllocator<B>, ctl: Ctl) -> Self {
         Self {
             interface: alloc.interface(),
-            ep_in: alloc.interrupt(8, 100),
+            ep_in: alloc.interrupt(8, 10),
             ctl,
         }
+    }
+
+    /// Queues an input report; `WouldBlock` while the previous one has not
+    /// been read (a host that has the interface open polls it).
+    pub fn send_event(&mut self, report: &[u8]) -> usb_device::Result<usize> {
+        self.ep_in.write(report)
     }
 
     fn hid_descriptor() -> [u8; 7] {

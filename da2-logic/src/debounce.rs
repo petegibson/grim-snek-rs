@@ -119,6 +119,14 @@ impl<const N: usize> DebounceBank<N> {
         (state, changed)
     }
 
+    /// Changes the debounce modes, keeping the debounced states.
+    pub fn set_modes(&mut self, modes: [Mode; N]) {
+        for (d, m) in self.inputs.iter_mut().zip(modes) {
+            d.mode = m;
+            d.count = 0;
+        }
+    }
+
     /// Debounced state word.
     pub fn state(&self) -> u16 {
         self.inputs

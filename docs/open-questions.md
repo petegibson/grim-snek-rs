@@ -10,8 +10,8 @@
 | 6 | Purpose of P1_5 (high), P0_0/P0_4/P0_31 (low); the circuit behind P0_1 (must be low to read left/right) | Trace on board; keep the levels in `hardware.md` meanwhile |
 | 7 | Is P0_15 the sensor NRESET? | Trace to sensor |
 | 8 | Regulators `1K811` / `1KP7E`: output voltages | Meter |
-| 9 | Sensor axis orientation and sign; wheel direction sign | Test in milestone 5/6 |
-| 10 | PAW3399 resolution/lift registers match PAW3395? | Partly resolved (see `sensor.md` "Register facts and sources"): two independent MIT drivers (one for PAW3399) agree on resolution 0x47–0x4B = CPI/50. Lift config (banked 0x4E) not used. Confirm on hardware that DPI changes take effect |
+| 9 | ~~Sensor axis orientation and sign; wheel direction sign~~ | **Resolved:** no swap or inversion on the DeathAdder V2; orientation and wheel direction are settings (`host-protocol.md`) |
+| 10 | PAW3399 resolution/lift registers match PAW3395? Separate Y resolution (0x4A/0x4B) now used for per-stage Y CPI | Partly resolved (see `sensor.md` "Register facts and sources"): two independent MIT drivers (one for PAW3399) agree on resolution 0x47–0x4B = CPI/50. Lift config (banked 0x4E) not used. Confirm on hardware that DPI changes take effect |
 | 11 | ISET resistor value (sets LED IMAX) | Read resistor; keep scaling conservative until known |
 | 12 | ~~Exact USB-ISP `firmware.bin` write semantics on LPC51U68~~ | **Resolved:** delete `firmware.bin`, then copy the new file (`just install-bootloader`) |
 
@@ -33,7 +33,7 @@ Code locations are marked `// VERIFY:` with the item number.
 | 19 | P0_1: held high, driven low for 100 µs around each button sample [verified: left/right work only this way] | Trace the circuit |
 | 20 | Scroll wheel: sampled every 250 µs; is that enough to avoid both missed transitions and contact bounce on the encoder? | `evtest` with fast spins; adjust `WHEEL_SAMPLE_US` |
 | 21 | USB ISP on this board: P0_31 is driven **low** by our firmware as a stock-level output. The ROM samples it only at reset (where the pin is back to its pull-up), so normal boot is unaffected — confirm | First reflash cycle |
-| 22 | Debounce values (left/right immediate with 1 ms lockout; others 3 ms press / 5 ms release) | Scope a mechanical switch; tune `DEBOUNCE` in `config.rs` |
+| 22 | Debounce values (left/right immediate with 1 ms lockout; others 3 ms press / 5 ms release) | Scope a mechanical switch; the values are settings now (`da2ctl.py input`), so only the defaults in `da2-logic/src/input.rs` need tuning |
 
 Reference documents that could not be fetched automatically (NXP's site
 redirects scripted downloads): **UM11071** LPC51U68 user manual rev 1.1

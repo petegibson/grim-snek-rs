@@ -1,8 +1,6 @@
 //! Compile-time configuration. Everything marked VERIFY needs checking on
 //! real hardware; see docs/open-questions.md.
 
-use da2_logic::debounce::Mode;
-
 /// The shared pid.codes test VID/PID (0x1209:0x0001); other devices may use
 /// it too, so host tools also match the product string (README "USB IDs").
 /// Never use Razer's IDs (1532:xxxx).
@@ -23,10 +21,8 @@ pub const SENSOR_SPI_HZ: u32 = 8_000_000;
 /// drivers (docs/sensor.md). VERIFY: open-questions #15. Set to false if
 /// DPI changes misbehave; CPI then stays at what the power-up script set.
 pub const SENSOR_APPLY_CPI: bool = true;
-/// VERIFY: open-questions #9 — sensor axis orientation.
-pub const SENSOR_SWAP_XY: bool = false;
-pub const SENSOR_INVERT_X: bool = false;
-pub const SENSOR_INVERT_Y: bool = false;
+// Sensor orientation and rotation are settings (`da2_logic::orient`, host
+// report 0x32); the default (none) matches the test mouse.
 
 // Wheel geometry and direction are settings (`da2_logic::detent::WheelConfig`,
 // host report 0x31); the defaults match the test mouse. The timings below are
@@ -51,35 +47,5 @@ pub const SAVE_DELAY_MS: u32 = 2000;
 /// skip most contact bounce. VERIFY: open-questions #20.
 pub const WHEEL_SAMPLE_US: u32 = 250;
 
-/// Debounce per button input, in `da2_logic::buttons::INPUT_NAMES` order.
-/// Left/right are optical (no bounce): immediate with 1 ms lockout. Others are
-/// mechanical: 3 ms press / 5 ms release (`hardware.md`: 2–5 ms).
-/// VERIFY: open-questions #22.
-pub const DEBOUNCE: [Mode; 8] = [
-    Mode::Immediate { lockout_ms: 1 },
-    Mode::Immediate { lockout_ms: 1 },
-    Mode::Stable {
-        press_ms: 3,
-        release_ms: 5,
-    },
-    Mode::Stable {
-        press_ms: 3,
-        release_ms: 5,
-    },
-    Mode::Stable {
-        press_ms: 3,
-        release_ms: 5,
-    },
-    Mode::Stable {
-        press_ms: 3,
-        release_ms: 5,
-    },
-    Mode::Stable {
-        press_ms: 3,
-        release_ms: 5,
-    },
-    Mode::Stable {
-        press_ms: 3,
-        release_ms: 5,
-    },
-];
+// Report rate and button debounce are settings (`da2_logic::input`, host
+// report 0x33); the defaults are the measured values (`hardware.md`).
