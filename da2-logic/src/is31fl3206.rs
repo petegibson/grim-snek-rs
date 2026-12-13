@@ -185,7 +185,7 @@ impl<I2C: I2c, P: OutputPin, D: DelayNs> Is31fl3206<I2C, P, D> {
     /// that is off keeps its scaling, so dithering to and from off does
     /// not touch them. If the frame is not sent, call
     /// [`Self::forget_ctrl`].
-    pub fn encode_outputs(&mut self, out: &[[crate::dither::Out; 3]]) -> Result<Frame, Error<I2C::Error>> {
+    pub fn encode_outputs(&mut self, out: &[[crate::led_levels::Out; 3]]) -> Result<Frame, Error<I2C::Error>> {
         self.per_channel([0; 3])?; // validates the map
         let mut ctrl = self.ctrl.unwrap_or([0; NUM_CHANNELS]);
         let mut pwm = [0u8; NUM_CHANNELS];
@@ -224,7 +224,7 @@ impl<I2C: I2c, P: OutputPin, D: DelayNs> Is31fl3206<I2C, P, D> {
     }
 
     /// [`Self::encode_outputs`], sent at once.
-    pub fn set_outputs(&mut self, out: &[[crate::dither::Out; 3]]) -> Result<(), Error<I2C::Error>> {
+    pub fn set_outputs(&mut self, out: &[[crate::led_levels::Out; 3]]) -> Result<(), Error<I2C::Error>> {
         let f = self.encode_outputs(out)?;
         for m in f.messages() {
             if let Err(e) = self.write(m) {
@@ -390,7 +390,7 @@ mod tests {
 
     #[test]
     fn outputs_set_pwm_and_scaling_and_rewrite_scaling_only_on_change() {
-        use crate::dither::Out;
+        use crate::led_levels::Out;
         let mut d = drv_zones(DEFAULT_ZONES);
         d.init().unwrap();
         let o = |pwm, ctrl| Out { pwm, ctrl };

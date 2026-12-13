@@ -19,7 +19,7 @@ use crate::debounce::DebounceBank;
 use crate::hid::{MouseReport, REPORT_LEN};
 use crate::idle::Idle;
 use crate::input::InputConfig;
-use crate::dither::{Dither, Outputs, DITHER_MS};
+use crate::led_levels::{self, Outputs, UPDATE_MS};
 use crate::lighting::{Frame, Levels, Lighting};
 use crate::macro_rec::Macro;
 use crate::motion::MotionAccumulator;
@@ -78,7 +78,6 @@ pub struct Mouse {
     wake_counts: u32,
     idle: Idle,
     lighting: Lighting,
-    dither: Dither,
     shown: Option<Outputs>,
     macro_rec: Macro,
     record_held: bool,
@@ -115,7 +114,6 @@ impl Mouse {
             wake_counts: 0,
             idle: Idle::new(now),
             lighting: Lighting::new(),
-            dither: Dither::new(),
             shown: None,
             macro_rec: Macro::new(),
             record_held: false,
@@ -262,14 +260,14 @@ impl Mouse {
     }
 
     /// LED driver registers to write, when they changed: the lighting is
-    /// computed and dithered every [`DITHER_MS`] (`crate::dither`), so
-    /// fades move in small steps. Call [`Mouse::leds_lost`] if the write fails.
+    /// computed every [`UPDATE_MS`] (`crate::led_levels`), so fades move in
+    /// small steps. Call [`Mouse::leds_lost`] if the write fails.
     pub fn leds(&mut self, ctl: &mut Ctl, now: u32, sensor_missing: bool) -> Option<Outputs> {
-        if !now.is_multiple_of(DITHER_MS) {
+        if !now.is_multiple_of(UPDATE_MS) {
             return None;
         }
         let levels = self.render_leds(ctl, now, sensor_missing);
-        let out = self.dither.frame(&levels);
+        let out = led_levels::outputs(&levels);
         if self.shown == Some(out) {
             return None;
         }
@@ -279,6 +277,7 @@ impl Mouse {
 
     fn render_leds(&mut self, ctl: &mut Ctl, now: u32, sensor_missing: bool) -> Levels {
         let idle_level = self.idle.level(now, &ctl.settings.idle);
+        let idle_fading = idle_level != u16::MAX && !self.idle.asleep();
         let p = ctl.settings.profile();
         let frame = Frame {
             colour: p.colour,
@@ -289,6 +288,7 @@ impl Mouse {
             suspended: self.usb.suspended,
             sensor_missing,
             idle_level,
+            idle_fading,
         };
         let levels = self.lighting.render_levels(now, &frame);
         ctl.host_led = self.lighting.host();
@@ -707,16 +707,16 @@ mod tests {
     }
 
     #[test]
-    fn dim_leds_dither_between_frames() {
+    fn steady_dim_leds_are_written_once() {
         let mut t = T::new();
         t.run(19, 0, (0, 0), UP);
-        // Brightness 3 of green 0xA0: 1.88 PWM steps, between 2 × 11/12 and 2.
+        // Brightness 3 of green 0xA0: 1.88 PWM steps, shown as 2 × 11/12.
         let p = &mut t.ctl.settings.profiles[0];
         p.colour = Rgb::new(0, 0xA0, 0);
         p.lighting = crate::lighting::ProfileLighting::uniform(p.colour);
         p.brightness = 3;
         let writes = (20..60).step_by(2).filter(|&ms| t.m.leds(&mut t.ctl, ms, false).is_some()).count();
-        assert!(writes >= 10, "{writes} writes");
+        assert_eq!(writes, 1);
     }
 
     #[test]

@@ -92,6 +92,11 @@ impl Idle {
     }
 
     /// Deliberate input: buttons, wheel, host LED writes.
+    /// The fade has ended at the idle brightness.
+    pub fn asleep(&self) -> bool {
+        self.asleep
+    }
+
     pub fn activity(&mut self, now: u32) {
         self.last_active = now;
         self.asleep = false;

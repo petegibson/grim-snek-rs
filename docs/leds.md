@@ -59,20 +59,27 @@ control registers at 0). Enable only OUT1–OUT9 in step 4.
 ## Smooth low brightness
 
 The 8-bit PWM makes big steps at the low end (1 → 2 doubles the light).
-The firmware keeps every LED at 16 bits until the end and then
-(`da2-logic/src/dither.rs`):
+The firmware keeps every LED at 16 bits, recomputes the lighting every
+2 ms, and then (`da2-logic/src/led_levels.rs`):
 
-1. combines PWM with the current scaling above, so PWM × 12, 11, 9 or 7
-   twelfths of IMAX gives levels between the PWM steps (between 1 and 2:
-   1.17, 1.5, 1.83). PWM and LED control latch together on the update
-   write, so a change of both is clean;
-2. dithers between the two nearest such levels, a frame every 2 ms, the
-   duty kept to eighths (quarters next to off) so the pattern repeats at
-   62 Hz or faster, between levels at most ~30% apart. A level that is
-   reachable exactly does not dither.
+1. shows each level as the nearest PWM × current scaling above (12, 11, 9
+   or 7 twelfths of IMAX), which adds levels between the PWM steps
+   (between 1 and 2: 1.17, 1.5, 1.83). PWM and LED control latch together
+   on the update write. Nothing alternates, so nothing flickers;
+2. keeps animations (breathe, the macro pulses, the idle fade while it
+   runs) at least 4.5 PWM steps bright on the colour's brightest channel
+   (`lighting::MIN_ANIMATED`, 1.8% of full): from there up neighbouring
+   levels are under 10% apart. Breathe dips to that glow instead of off;
+   the idle fade glides down to it, then steps once to the idle
+   brightness. Steady settings below it are shown as they are.
+
+Breathe and the idle fade follow a square law (gamma 2), so they do not rush
+through the dim end.
+
+Temporal dithering between levels was tried and dropped: it smoothed the
+average but left visible artifacts.
 
 A frame (PWM, LED control when it changed, update) is up to 31 bytes, about
 0.7 ms at 400 kHz, the driver's limit. It goes out without blocking
 (`I2cMaster::start_write` / `poll`, a byte per main-loop pass), so the 1 ms
-tick is not delayed: measured longest tick 544 µs while dithering, none
-over 1 ms.
+tick is not delayed.
