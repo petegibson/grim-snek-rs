@@ -34,7 +34,7 @@ use da2_logic::is31fl3206::{self, Is31fl3206};
 use da2_logic::lighting::{Frame, Lighting, NUM_ZONES};
 use da2_logic::macro_rec::Macro;
 use da2_logic::motion::MotionAccumulator;
-use da2_logic::orient::Orientation;
+use da2_logic::orient::{self, Orientation, Scale};
 use da2_logic::paw3399::Paw3399;
 use da2_logic::settings::Settings;
 
@@ -162,6 +162,7 @@ fn main() -> ! {
     let mut input_cfg = ctl.ctl.settings.input;
     let mut debounce = DebounceBank::new(input_cfg.debounce_modes());
     let mut orient = Orientation::new(ctl.ctl.settings.sensor);
+    let mut scale = Scale::new((1, 1, 1));
     let mut last_report: u32 = 0;
     // What the last event report covered, and the reasons still to send.
     let mut event_state = ctl.ctl.event_report(0);
@@ -345,12 +346,12 @@ fn main() -> ! {
         } else {
             p.current_cpi_xy()
         };
-        // Profile X/Y are pointer axes; the sensor's are swapped with them.
-        let want = if ctl.ctl.settings.sensor.swap_xy {
-            (cy, cx)
-        } else {
-            (cx, cy)
-        };
+        // Sensor registers, and any scaling after rotation (screen Y).
+        let plan = orient::cpi_plan(&ctl.ctl.settings.sensor, cx, cy);
+        let want = plan.sensor;
+        if scale.params() != plan.scale {
+            scale = Scale::new(plan.scale);
+        }
         if sensor_ok && config::SENSOR_APPLY_CPI && applied_cpi != Some(want) {
             applied_cpi = sensor.set_cpi_xy(want.0, want.1).is_ok().then_some(want);
         }
@@ -412,7 +413,8 @@ fn main() -> ! {
         if sensor_ok {
             if let Ok(burst) = sensor.read_burst() {
                 let (sx, sy) = burst.deltas();
-                let (dx, dy) = orient.apply(sx, sy);
+                let (rx, ry) = orient.apply(sx, sy);
+                let (dx, dy) = scale.apply(rx, ry);
                 motion.add_motion(dx, dy);
                 let s = &ctl.ctl.settings;
                 idle.motion(ms, dx, dy, s.idle.wake_counts(want.0.max(want.1)));

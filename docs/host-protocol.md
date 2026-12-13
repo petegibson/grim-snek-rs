@@ -26,8 +26,17 @@ changed (report `0x22`, `da2ctl.py indicators`).
   profile 1 --y-cpi 400,1200` makes stage 1 800 × 400 (X × Y) and stage 2
   1600 × 1200, and leaves stages 3 and 4 equal. X and Y are the
   pointer's axes; with *swap X/Y* (below) the firmware writes them to the
-  swapped sensor registers. Rotation turns the motion after the CPI is
-  applied.
+  swapped sensor registers. By default the sensor applies them along the
+  mouse's own axes and rotation then turns the motion, so with a rotation
+  "Y" is the mouse's forward/back direction. With *Y along the screen*
+  (`da2ctl.py sensor --y-axis screen`) it is the pointer's vertical at any
+  rotation instead: the sensor runs at the higher of the two CPIs and the
+  firmware scales the other screen axis down after rotating, carrying the
+  remainder so no movement is lost (it never scales up, so motion is never
+  coarser than the sensor measured). Without rotation the two are the same.
+  To check it, `da2ctl.py motion` adds up the counts the mouse
+  sends and converts them to mm at the current X and Y CPI: move the
+  mouse along a ruler and both axes should read the distance moved.
 * **DPI shift:** map a button to *dpi-shift* (`0x13`) and, while it is
   held, both axes use the profile's shift CPI (default 400): `da2ctl.py
   profile 1 --button forward=dpi-shift --shift-cpi 400`. Releasing it
@@ -199,7 +208,7 @@ Indices are 0-based on the wire (`da2ctl.py` shows them 1-based).
 | `0x22` indicators | 4 | get/set | DPI indicator (0/1, default 1), its duration (u16 ms, default 1500), profile blink (0/1, default 1). Added in protocol version 5. |
 | `0x30` wheel log | 50 | get | diagnostics: event count (0–8), events dropped since last read, then 8 × 6-byte events: u32 timestamp µs, flags (bits 0–1 raw encoder state A<<1\|B, bit 7 position is a learnt shifted detent), i8 wheel step sent. An event is logged for every pin change and every sample that sent a step. Reading removes the events. `da2ctl.py wheel-log` uses it. |
 | `0x31` wheel config | 4 | get/set | transitions per detent (2 or 4), detents per turn (0 = no learning), rest state (A<<1\|B, 0–3), invert (0/1). Saved like the profiles. Added in protocol version 2. |
-| `0x32` sensor | 3 | get/set | orientation flags (bit 0 swap X/Y, bit 1 invert X, bit 2 invert Y), i16 rotation in degrees (−180–180, positive = clockwise on screen). Default all 0. Added in protocol version 5. |
+| `0x32` sensor | 3 | get/set | flags (bit 0 swap X/Y, bit 1 invert X, bit 2 invert Y, bit 3 separate Y CPI along the screen's vertical instead of the mouse's forward/back axis), i16 rotation in degrees (−180–180, positive = clockwise on screen). Default all 0. Added in protocol version 5. |
 | `0x33` input | 4 | get/set | report interval in ms (1, 2, 4 or 8 = 1000, 500, 250, 125 Hz; default 1), optical lockout ms (0–30, default 1), mechanical press ms (1–30, default 3), mechanical release ms (1–30, default 5). Added in protocol version 5. |
 | `0x40` sensor init | 36 | get/set | the sensor power-up script (`sensor.md`); see below. Added in protocol version 3. |
 
@@ -236,7 +245,7 @@ next profile, `0x13` DPI shift (hold; protocol 5), `0x20` macro record
 | Offset | Size | Field |
 |---|---|---|
 | 0 | 1 | protocol version |
-| 1 | 4 | feature bits: 0 profiles + state, 1 profile extension, 2 host LEDs, 3 LED idle, 4 indicators, 5 wheel log, 6 wheel config, 7 sensor orientation, 8 input timing, 9 sensor init, 10 event reports, 11 separate X/Y CPI, 12 macros |
+| 1 | 4 | feature bits: 0 profiles + state, 1 profile extension, 2 host LEDs, 3 LED idle, 4 indicators, 5 wheel log, 6 wheel config, 7 sensor orientation, 8 input timing, 9 sensor init, 10 event reports, 11 separate X/Y CPI, 12 macros, 13 screen-relative Y (sensor flag bit 3) |
 | 5 | 1 | profiles |
 | 6 | 1 | max DPI stages |
 | 7 | 6 | CPI minimum, maximum, step (u16 each) |

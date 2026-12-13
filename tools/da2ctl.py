@@ -16,6 +16,7 @@ Examples:
   da2ctl.py sensor --rotate -10 | --swap-xy yes --invert-x yes
   da2ctl.py input --rate 500 --press 4 --release 6
   da2ctl.py watch                          # print change notifications
+  da2ctl.py motion                         # measure X/Y counts against a ruler
   da2ctl.py caps                           # capabilities report
   da2ctl.py led ff0000 --effect blink --period 500 --timeout 10
   da2ctl.py led ff0000 00ff00 0000ff       # bottom, logo, wheel
@@ -30,6 +31,7 @@ Examples:
 
 import argparse
 import fcntl
+import select
 import glob
 import os
 import struct
@@ -40,6 +42,8 @@ import zlib
 
 VID, PID = 0x1209, 0x0001
 VENDOR_PAGE = bytes([0x06, 0x00, 0xFF])
+MOUSE_PAGE = bytes([0x05, 0x01, 0x09, 0x02])  # Generic Desktop, Mouse
+MOUSE_REPORT_LEN = 7  # buttons, x (i16), y (i16), wheel, pan
 
 ID_INFO, ID_STATE, ID_COMMAND, ID_PROFILE, ID_LED = 0x01, 0x02, 0x03, 0x10, 0x20
 ID_CAPS, CAPS_LEN, ID_EVENT, EVENT_LEN = 0x04, 36, 0x05, 5
@@ -49,7 +53,7 @@ ID_SENSOR, SENSOR_LEN = 0x32, 3
 ID_INPUT, INPUT_LEN = 0x33, 4
 RATES = {1000: 1, 500: 2, 250: 4, 125: 8}
 FEATURES = ["profiles", "profile-ext", "host-led", "led-idle", "indicators", "wheel-log",
-            "wheel-config", "sensor", "input", "sensor-init", "events", "xy-cpi", "macros"]
+            "wheel-config", "sensor", "input", "sensor-init", "events", "xy-cpi", "macros", "screen-y"]
 LEN = {ID_INFO: 7, ID_STATE: 3, ID_COMMAND: 1, ID_LED: 15}
 PROFILE_LEN = 24
 NUM_PROFILES = 3
@@ -129,7 +133,7 @@ def _ioc(nr, size):
     return (3 << 30) | (size << 16) | (ord("H") << 8) | nr
 
 
-def find_device(quiet=False):
+def find_device(quiet=False, page=VENDOR_PAGE):
     for node in sorted(glob.glob("/sys/class/hidraw/hidraw*")):
         try:
             with open(os.path.join(node, "device/uevent")) as f:
@@ -138,7 +142,7 @@ def find_device(quiet=False):
                 desc = f.read()
         except OSError:
             continue
-        if f"HID_ID=0003:{VID:08X}:{PID:08X}" in uevent and desc.startswith(VENDOR_PAGE):
+        if f"HID_ID=0003:{VID:08X}:{PID:08X}" in uevent and desc.startswith(page):
             return "/dev/" + os.path.basename(node)
     if quiet:
         raise LookupError("control interface not found")
@@ -210,7 +214,8 @@ def show_indicators(r):
 def show_sensor_cfg(r):
     flags, rot = r[0], struct.unpack_from("<h", r, 1)[0]
     names = [n for b, n in [(1, "swap-xy"), (2, "invert-x"), (4, "invert-y")] if flags & b]
-    print(f"sensor: orientation {', '.join(names) or 'normal'}, rotation {rot} degrees")
+    yaxis = "screen vertical" if flags & 8 else "mouse forward/back"
+    print(f"sensor: orientation {', '.join(names) or 'normal'}, rotation {rot} degrees, Y CPI along {yaxis}")
 
 
 def show_input(r):
@@ -230,6 +235,60 @@ def show_caps(c):
           f"({', '.join(effects)}), rates {'/'.join(rates)} Hz, debounce <= {c[16]} ms, rotation +-{rot}")
     funcs = [FUNCTION_NAMES.get(f, hex(f)) for f in c[21:] if f != 0xFF]
     print(f"{c[19]} inputs (input {c[20] + 1} is always profile); functions: {' '.join(funcs)}")
+
+
+def current_cpi(dev):
+    """(x, y) CPI the active stage (or a held DPI shift) is using."""
+    active, stage, _ = dev.get(ID_STATE, LEN[ID_STATE])
+    p = dev.get(ID_PROFILE + active, PROFILE_LEN)
+    x = struct.unpack_from("<H", p, 6 + 2 * stage)[0]
+    if dev.get(ID_INFO, LEN[ID_INFO])[0] < 5:
+        return x, x
+    e = dev.get(ID_PROFILE_EXT + active, PROFILE_EXT_LEN)
+    if dev.get(ID_EVENT, EVENT_LEN)[4]:
+        shift = struct.unpack_from("<H", e, 13)[0]
+        return shift, shift
+    y = struct.unpack_from("<H", e, 15 + 2 * stage)[0]
+    return x, y or x
+
+
+def motion(dev):
+    path = find_device(page=MOUSE_PAGE)
+    try:
+        fd = os.open(path, os.O_RDONLY)
+    except PermissionError:
+        sys.exit(f"no permission for {path}: add the udev rule (docs/host-protocol.md)")
+    cx, cy = current_cpi(dev)
+    sensor = dev.get(ID_SENSOR, SENSOR_LEN) if dev.get(ID_INFO, LEN[ID_INFO])[0] >= 5 else bytes(3)
+    rot = struct.unpack_from("<h", sensor, 1)[0]
+    print(f"CPI x {cx}, y {cy}" + (f"  (rotation {rot} degrees mixes the axes: set it to 0 to measure)" if rot else ""))
+    print("Move the mouse a known distance along a ruler (e.g. 100 mm straight towards")
+    print("you), then compare. Enter = print and reset, Ctrl-C = quit.")
+    print("The pointer moves too; the desktop's pointer speed does not affect the counts.\n")
+    x = y = 0
+    inputs = [fd, sys.stdin]
+    def show(end):
+        mx, my = x * 25.4 / cx, y * 25.4 / cy
+        print(f"\r  x {x:+7d} counts = {mx:+8.1f} mm    y {y:+7d} counts = {my:+8.1f} mm   ", end=end, flush=True)
+    try:
+        while True:
+            r, _, _ = select.select(inputs, [], [], 0.2)
+            if sys.stdin in r:
+                if not sys.stdin.readline():
+                    inputs.remove(sys.stdin)  # no terminal: just keep counting
+                    continue
+                show("\n")
+                x = y = 0
+            if fd in r:
+                rep = os.read(fd, 64)
+                if len(rep) == MOUSE_REPORT_LEN:
+                    dx, dy = struct.unpack_from("<hh", rep, 1)
+                    x, y = x + dx, y + dy
+                    show("")
+    except KeyboardInterrupt:
+        show("\n")
+    finally:
+        os.close(fd)
 
 
 def watch(dev):
@@ -388,6 +447,8 @@ def main():
     sp.add_argument("--invert-x", choices=["yes", "no"])
     sp.add_argument("--invert-y", choices=["yes", "no"])
     sp.add_argument("--rotate", type=int, help="degrees, -180..180; positive turns pointer motion clockwise")
+    sp.add_argument("--y-axis", choices=["mouse", "screen"],
+                    help="separate Y CPI along the mouse's forward/back axis (default) or the screen's vertical")
     sp = sub.add_parser("input", help="show or change the report rate and button debounce")
     sp.add_argument("--rate", type=int, choices=sorted(RATES), help="report rate in Hz")
     sp.add_argument("--lockout", type=int, help="left/right (optical) lockout ms, 0-30")
@@ -395,6 +456,7 @@ def main():
     sp.add_argument("--release", type=int, help="other buttons: release debounce ms, 1-30")
     sub.add_parser("caps", help="show the capabilities report")
     sub.add_parser("watch", help="print change notifications from the mouse")
+    sub.add_parser("motion", help="add up pointer counts, in mm at the current CPI, to check X/Y sensitivity")
     sp = sub.add_parser("sensor-init", help="store, check or erase the sensor power-up script")
     sp.add_argument("action", choices=["status", "write", "erase"])
     sp.add_argument("file", nargs="?", help="script file for write (from `just backup` or the extractor)")
@@ -528,6 +590,8 @@ def main():
             dev.set(ID_LED_IDLE, new)
             print("changed (saved to flash after 2 s)")
         show_idle(dev.get(ID_LED_IDLE, LED_IDLE_LEN))
+    elif args.cmd == "motion":
+        motion(dev)
     elif args.cmd in ("indicators", "sensor", "input", "caps", "watch"):
         if dev.get(ID_INFO, LEN[ID_INFO])[0] < 5:
             sys.exit(f"{args.cmd} needs firmware with protocol 5")
@@ -550,7 +614,8 @@ def main():
         elif args.cmd == "sensor":
             r = bytearray(dev.get(ID_SENSOR, SENSOR_LEN))
             new = bytearray(r)
-            for bit, val in [(1, args.swap_xy), (2, args.invert_x), (4, args.invert_y)]:
+            for bit, val in [(1, args.swap_xy), (2, args.invert_x), (4, args.invert_y),
+                             (8, {"screen": "yes", "mouse": "no"}.get(args.y_axis))]:
                 if val:
                     new[0] = new[0] | bit if val == "yes" else new[0] & ~bit
             if args.rotate is not None:
