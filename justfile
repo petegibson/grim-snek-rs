@@ -22,8 +22,16 @@ test:
     {{cargo}} clippy --locked --release --target {{target}} -p grim-snek-bootloader -p da2-firmware -- -D warnings
 
 # Upload a firmware image over DFU (default: the one `just build` made).
+# Uses dfu-util from PATH; without one, falls back to running it with Nix.
 flash-app image=app: build
-    nix run nixpkgs#dfu-util -- -d 1209:0001 -E 2 -a 0 -s 0x8000:leave -D "$1"
+    #!/usr/bin/env bash
+    set -euo pipefail
+    dfu=(dfu-util)
+    if ! command -v dfu-util >/dev/null; then
+        command -v nix >/dev/null || { echo "dfu-util not found: install it (docs/BUILD.md)." >&2; exit 1; }
+        dfu=(nix run nixpkgs#dfu-util --)
+    fi
+    "${dfu[@]}" -d 1209:0001 -E 2 -a 0 -s 0x8000:leave -D "$1"
 
 # Copy the flash of a mouse in NXP ROM USB mode (drive "CRP DISABLD") to
 # backup/<time>/firmware.bin and extract the sensor power-up script from it.

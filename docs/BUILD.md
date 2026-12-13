@@ -23,11 +23,17 @@ udev/                 udev rules for user access
 
 - `rustup` (the pinned toolchain and target install from `rust-toolchain.toml`)
   and `just`.
-- A host C linker (`cc`) for build scripts and host tests; on NixOS
-  `nix-shell -p gcc just`.
-- `dfu-util` (the justfile runs it with `nix run nixpkgs#dfu-util`; edit
-  `flash-app` to use a system one), `udisksctl` for the ROM drive recipes,
-  Python 3 for the tools.
+- A host C linker (`cc`) for build scripts and host tests.
+- `dfu-util` for `just flash-app` (from PATH; if it is missing and Nix is
+  installed, the recipe runs it with `nix run nixpkgs#dfu-util`),
+  `udisksctl`, `lsblk` and `findmnt` for the ROM drive recipes (Linux),
+  Python 3 for the tools, and optionally `probe-rs` for logs.
+
+With Nix, `nix develop` (flake) or `nix-shell` gives a shell with all of
+these, the same in both (`nix/devshell.nix`, nixpkgs pinned by
+`flake.lock`; Linux and Apple-silicon macOS). It is optional: the
+justfile does not depend on it. A clone that uses git's SHA-256 object
+format cannot be read by Nix's flake fetcher yet: use `nix-shell` there.
 - Only for regenerating the PAC: `cargo install --locked svd2rust@0.37.1 form@0.13.0`.
 
 The build needs no Razer data: the sensor power-up script is stored on the
