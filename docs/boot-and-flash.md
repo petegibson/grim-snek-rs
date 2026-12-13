@@ -11,9 +11,17 @@
 | `0x3E000–0x3FFFF` | settings ring, 32 × 256 B (`host-protocol.md`) | the app |
 
 The constants live in `grim-boot/src/lib.rs`, shared by the bootloader, the
-firmware and `xtask`. DFU erases whole 32 KiB sectors as it writes, so a DFU
-download stops at the end of the application; the last sector's pages are
-only ever erased page by page by the app (ROM IAP).
+firmware and `xtask`.
+
+`0x3DF00–0x3FFFF` is the bootloader's **persistent area**: data the app
+keeps across updates. The bootloader's DFU memory map lists sectors 1–6 as
+32 KiB blocks and the last sector as 256-byte pages
+(`@Application Flash/0x00008000/06*032Kg,95*256Bg,33*256Bg`), so `dfu-util`
+erases only what a download covers, and a mass erase stops before the
+persistent area. A download addressed to it replaces it: that is how
+`just backup-persistent` / `just restore-persistent` save and restore the
+sensor script and settings. Another app for this bootloader can use the
+area for its own data or ignore it.
 
 ## Boot sequence
 
@@ -63,6 +71,16 @@ outside the repo.
 only needed if you want the backup without installing.
 
 ## Installing
+
+Installing (or reinstalling) the bootloader through the ROM drive erases
+the **whole** flash, including the sensor script and settings. If Grim Snek
+is already installed, save them first and restore them afterwards:
+
+```sh
+just backup-persistent              # -> backup/<time>/persistent.bin
+# ... install the bootloader and flash the app as below, then:
+just restore-persistent             # instead of just sensor-init
+```
 
 ```sh
 just install-bootloader /dev/sdX    # mouse in ROM USB mass storage, as above

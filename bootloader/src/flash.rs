@@ -1,17 +1,16 @@
 use core::cell::Cell;
 
-use grim_boot::{image, APP_START, FLASH_END};
+use grim_boot::{image, Erase, APP_START, DFU_MEM_MAP, ERASE_ALL, FLASH_END, PAGE_LEN};
 use lpc51u68_hal::{clocks, timer};
 use usbd_dfu::{DFUManifestationError, DFUMemError, DFUMemIO};
 
 const PAGE_SIZE: usize = 256;
-const SECTOR_SIZE: u32 = 32 * 1024;
-const FIRST_APP_SECTOR: u32 = APP_START / SECTOR_SIZE;
-const LAST_APP_SECTOR: u32 = FLASH_END / SECTOR_SIZE - 1;
+const SECTOR_SIZE: u32 = grim_boot::SECTOR_LEN;
 const CLOCK_KHZ: u32 = clocks::MAIN_CLOCK_HZ / 1000;
 const PREPARE_SECTORS: u32 = 50;
 const PROGRAM_FLASH: u32 = 51;
 const ERASE_SECTORS: u32 = 52;
+const ERASE_PAGES: u32 = 59;
 
 #[repr(align(4))]
 pub struct ApplicationFlash<'a> {
@@ -29,13 +28,22 @@ impl<'a> ApplicationFlash<'a> {
         }
     }
 
-    fn erase_sectors(first: u32, last: u32) -> Result<(), DFUMemError> {
-        if first < FIRST_APP_SECTOR || last > LAST_APP_SECTOR || first > last {
+    /// Runs one erase from `grim_boot` (which only yields app sectors and
+    /// pages of the last sector).
+    fn run_erase(e: Erase) -> Result<(), DFUMemError> {
+        let (command, first, last, sectors) = match e {
+            Erase::Sectors(a, b) => (ERASE_SECTORS, a, b, (a, b)),
+            Erase::Pages(a, b) => {
+                let s = |p: u32| p * PAGE_LEN / SECTOR_SIZE;
+                (ERASE_PAGES, a, b, (s(a), s(b)))
+            }
+        };
+        if sectors.0 < APP_START / SECTOR_SIZE || first > last {
             return Err(DFUMemError::Address);
         }
         cortex_m::interrupt::free(|_| {
-            if !crate::iap([PREPARE_SECTORS, first, last, 0, 0])
-                || !crate::iap([ERASE_SECTORS, first, last, CLOCK_KHZ, 0])
+            if !crate::iap([PREPARE_SECTORS, sectors.0, sectors.1, 0, 0])
+                || !crate::iap([command, first, last, CLOCK_KHZ, 0])
             {
                 return Err(DFUMemError::Erase);
             }
@@ -46,11 +54,11 @@ impl<'a> ApplicationFlash<'a> {
 
 impl DFUMemIO for ApplicationFlash<'_> {
     const INITIAL_ADDRESS_POINTER: u32 = APP_START;
-    const MEM_INFO_STRING: &'static str = "@Application Flash/0x00008000/07*032Kg";
+    const MEM_INFO_STRING: &'static str = DFU_MEM_MAP;
     const TRANSFER_SIZE: u16 = PAGE_SIZE as u16;
     const PROGRAM_TIME_MS: u32 = 10;
     const ERASE_TIME_MS: u32 = 200;
-    const FULL_ERASE_TIME_MS: u32 = 1500;
+    const FULL_ERASE_TIME_MS: u32 = 2000;
     const MANIFESTATION_TIME_MS: u32 = 100;
     const MANIFESTATION_TOLERANT: bool = false;
 
@@ -111,16 +119,15 @@ impl DFUMemIO for ApplicationFlash<'_> {
         Ok(())
     }
 
+    /// One erase block of [`DFU_MEM_MAP`]: a sector, or a page in the last
+    /// sector (including the persistent area, when addressed on purpose).
     fn erase(&mut self, address: u32) -> Result<(), DFUMemError> {
-        if !in_app(address, SECTOR_SIZE as usize) || !address.is_multiple_of(SECTOR_SIZE) {
-            return Err(DFUMemError::Address);
-        }
-        let sector = address / SECTOR_SIZE;
-        Self::erase_sectors(sector, sector)
+        Self::run_erase(grim_boot::erase(address).ok_or(DFUMemError::Address)?)
     }
 
+    /// Everything but the persistent area (sensor script, settings).
     fn erase_all(&mut self) -> Result<(), DFUMemError> {
-        Self::erase_sectors(FIRST_APP_SECTOR, LAST_APP_SECTOR)
+        ERASE_ALL.into_iter().try_for_each(Self::run_erase)
     }
 
     fn manifestation(&mut self) -> Result<(), DFUManifestationError> {

@@ -12,9 +12,12 @@
 //! | `0x3DF00..0x3E000`  | sensor init page (`da2_logic::sensor_page`) |
 //! | `0x3E000..0x40000`  | settings ring (`da2_logic::settings`) |
 //!
-//! The bootloader's DFU erases whole 32 KiB sectors, so writing the last
-//! sector over DFU would also erase the sensor init and settings pages; the
-//! firmware writes those pages itself with page erase.
+//! `0x3DF00..0x40000` is the **persistent area**: data an app keeps across
+//! updates (here the sensor script and settings). The bootloader's DFU
+//! erases sectors 1–6 whole and the last sector page by page ([`erase`]),
+//! so an app update or a mass erase never touches it; a DFU download
+//! addressed to it still replaces it (backup / restore). An app is free
+//! to leave it unused.
 #![cfg_attr(not(test), no_std)]
 
 #[cfg(target_os = "none")]
@@ -36,4 +39,109 @@ pub const FLASH_END: u32 = 0x4_0000;
 /// Flash page size.
 pub const PAGE_LEN: u32 = 256;
 
+/// Start of the persistent area (kept by app updates and mass erase).
+pub const PERSIST_START: u32 = SENSOR_PAGE;
+/// Flash sector size.
+pub const SECTOR_LEN: u32 = 32 * 1024;
+/// Start of the last sector, which DFU erases page by page.
+pub const PAGED_START: u32 = FLASH_END - SECTOR_LEN;
+
 const _: () = assert!(SENSOR_PAGE + PAGE_LEN == SETTINGS_START);
+const _: () = assert!(APP_START.is_multiple_of(SECTOR_LEN) && PERSIST_START > PAGED_START);
+
+/// The bootloader's DFU memory map (DfuSe), in erase blocks: six 32 KiB
+/// sectors, then the last sector as 256-byte pages, app part and persistent
+/// area. `tests::mem_map_matches_layout` checks it against the constants.
+pub const DFU_MEM_MAP: &str = "@Application Flash/0x00008000/06*032Kg,95*256Bg,33*256Bg";
+
+/// A flash erase: inclusive sector or page numbers (ROM IAP commands 52 / 59).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Erase {
+    Sectors(u32, u32),
+    Pages(u32, u32),
+}
+
+/// The erase for the DFU erase block starting at `address` (a sector before
+/// the last sector, a page in it), or `None` if that is not a block start
+/// the bootloader may erase.
+pub fn erase(address: u32) -> Option<Erase> {
+    if (APP_START..PAGED_START).contains(&address) && address.is_multiple_of(SECTOR_LEN) {
+        let s = address / SECTOR_LEN;
+        Some(Erase::Sectors(s, s))
+    } else if (PAGED_START..FLASH_END).contains(&address) && address.is_multiple_of(PAGE_LEN) {
+        let p = address / PAGE_LEN;
+        Some(Erase::Pages(p, p))
+    } else {
+        None
+    }
+}
+
+/// A DFU mass erase: everything from [`APP_START`] up to the persistent area.
+pub const ERASE_ALL: [Erase; 2] = [
+    Erase::Sectors(APP_START / SECTOR_LEN, PAGED_START / SECTOR_LEN - 1),
+    Erase::Pages(PAGED_START / PAGE_LEN, PERSIST_START / PAGE_LEN - 1),
+];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// (start, block size, count, attribute) per DfuSe segment.
+    fn segments(map: &str) -> (u32, Vec<(u32, u32, char)>) {
+        let mut parts = map.trim_start_matches('@').split('/');
+        let _name = parts.next().unwrap();
+        let start = u32::from_str_radix(parts.next().unwrap().trim_start_matches("0x"), 16).unwrap();
+        let segs = parts
+            .next()
+            .unwrap()
+            .split(',')
+            .map(|s| {
+                let (n, rest) = s.split_once('*').unwrap();
+                let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+                let mut tail = rest[digits.len()..].chars();
+                let unit = match tail.next().unwrap() {
+                    'B' => 1,
+                    'K' => 1024,
+                    u => panic!("unit {u}"),
+                };
+                (n.parse().unwrap(), digits.parse::<u32>().unwrap() * unit, tail.next().unwrap())
+            })
+            .collect();
+        (start, segs)
+    }
+
+    #[test]
+    fn mem_map_matches_layout() {
+        let (start, segs) = segments(DFU_MEM_MAP);
+        assert_eq!(start, APP_START);
+        let blocks: Vec<u32> = segs
+            .iter()
+            .flat_map(|&(n, size, attr)| {
+                assert_eq!(attr, 'g'); // readable, erasable, writable
+                (0..n).map(move |_| size)
+            })
+            .collect();
+        let mut a = start;
+        for size in blocks {
+            assert!(erase(a).is_some(), "block at {a:#x}");
+            a += size;
+        }
+        assert_eq!(a, FLASH_END);
+        // The persistent area starts on a segment boundary.
+        let app_blocks: u32 = segs.iter().take(2).map(|&(n, size, _)| n * size).sum();
+        assert_eq!(APP_START + app_blocks, PERSIST_START);
+    }
+
+    #[test]
+    fn erase_blocks_and_mass_erase_spare_the_persistent_area() {
+        assert_eq!(erase(0x8000), Some(Erase::Sectors(1, 1)));
+        assert_eq!(erase(0x30000), Some(Erase::Sectors(6, 6)));
+        assert_eq!(erase(0x38000), Some(Erase::Pages(0x380, 0x380)));
+        assert_eq!(erase(SETTINGS_START), Some(Erase::Pages(0x3E0, 0x3E0)));
+        for bad in [0, 0x7F00, 0x8100, 0x38080, FLASH_END] {
+            assert_eq!(erase(bad), None);
+        }
+        assert_eq!(ERASE_ALL, [Erase::Sectors(1, 6), Erase::Pages(0x380, 0x3DE)]);
+        assert_eq!(0x3DE * PAGE_LEN + PAGE_LEN, PERSIST_START);
+    }
+}

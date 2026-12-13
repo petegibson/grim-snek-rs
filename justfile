@@ -22,8 +22,37 @@ test:
     {{cargo}} clippy --locked --release --target {{target}} -p grim-snek-bootloader -p da2-firmware -- -D warnings
 
 # Upload a firmware image over DFU (default: the one `just build` made).
-# Uses dfu-util from PATH; without one, falls back to running it with Nix.
 flash-app image=app: build
+    just dfu -s 0x8000:leave -D {{quote(image)}}
+
+# Save the persistent area (sensor script and settings, 0x3DF00..0x40000)
+# over DFU to backup/<time>/persistent.bin, e.g. before reinstalling the
+# bootloader. The mouse stays in DFU afterwards.
+backup-persistent:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    dir={{quote(backups)}}/$(date +%Y%m%d-%H%M%S)
+    mkdir -p -- "$dir"
+    just dfu -s 0x3DF00:8448 -U "$dir/persistent.bin"
+    echo "Saved $dir/persistent.bin; restore with: just restore-persistent"
+
+# Write a saved persistent area back over DFU (default: the newest backup's)
+# and start the app.
+restore-persistent file="":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    file=$1
+    if [[ -z $file ]]; then
+        file=$(ls -1d {{quote(backups)}}/*/persistent.bin 2>/dev/null | tail -n 1)
+        [[ -n $file ]] || { echo "No backup/*/persistent.bin: run 'just backup-persistent' first." >&2; exit 1; }
+    fi
+    [[ $(stat -c %s -- "$file") == 8448 ]] || { echo "$file is not an 8448-byte persistent area." >&2; exit 1; }
+    just dfu -s 0x3DF00:leave -D "$file"
+
+# Run dfu-util on the mouse (switching it into the bootloader if needed).
+# Uses dfu-util from PATH; without one, falls back to running it with Nix.
+[private]
+dfu *args:
     #!/usr/bin/env bash
     set -euo pipefail
     dfu=(dfu-util)
@@ -31,7 +60,7 @@ flash-app image=app: build
         command -v nix >/dev/null || { echo "dfu-util not found: install it (docs/BUILD.md)." >&2; exit 1; }
         dfu=(nix run nixpkgs#dfu-util --)
     fi
-    "${dfu[@]}" -d 1209:0001 -E 2 -a 0 -s 0x8000:leave -D "$1"
+    "${dfu[@]}" -d 1209:0001 -E 2 -a 0 "$@"
 
 # Copy the flash of a mouse in NXP ROM USB mode (drive "CRP DISABLD") to
 # backup/<time>/firmware.bin and extract the sensor power-up script from it.
