@@ -132,7 +132,7 @@ Sources:
 | Ripple control | 0x5A bit 7, enabled ≥ 9000 CPI by AIALRA | not implemented (stages ≤ 6400) |
 | Lift cut-off | bank 0x0C reg 0x4E bits (1/2/3 mm) per AIALRA | not implemented; script default kept |
 | Shutdown | 0x3B = 0xB6; wake needs reset + full init | DS3360, AIALRA, DS3395 note — confirmed; driver method only, unused |
-| Product ID | reg 0x00 (logged only) | DS3360, AIALRA — confirmed address; PAW3399 value unknown |
+| Product ID | reg 0x00: 0x4F on the test mouse [verified, diagnostics report]; checked twice a second to detect a sensor that reset | DS3360, AIALRA — confirmed address |
 
 Note the stock-derived script may already contain the "tail" writes that the
 open drivers perform after the init-status poll; the driver replays the script
