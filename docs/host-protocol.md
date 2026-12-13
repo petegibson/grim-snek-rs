@@ -27,7 +27,9 @@ changed (report `0x22`, `da2ctl.py indicators`).
   1600 × 1200, and leaves stages 3 and 4 equal. X and Y are the
   pointer's axes; with *swap X/Y* (below) the firmware writes them to the
   swapped sensor registers. Rotation turns the motion after the CPI is
-  applied.
+  applied. To check it, `da2ctl.py motion` adds up the counts the mouse
+  sends and converts them to mm at the current X and Y CPI: move the
+  mouse along a ruler and both axes should read the distance moved.
 * **DPI shift:** map a button to *dpi-shift* (`0x13`) and, while it is
   held, both axes use the profile's shift CPI (default 400): `da2ctl.py
   profile 1 --button forward=dpi-shift --shift-cpi 400`. Releasing it
