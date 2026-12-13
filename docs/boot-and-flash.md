@@ -75,12 +75,28 @@ just backup /dev/sdX
 ```
 
 This mounts the drive read-only and copies `firmware.bin` (the whole flash)
-to `backup/<time>/` with its sha256, then extracts `sensor_init.bin` next to
-it. `backup/` is gitignored: **never commit or share it**, but do keep a copy
-outside the repo.
+twice, comparing the two reads, to `~/.local/share/grim-snek/backups/<time>/`
+(set `GRIM_SNEK_BACKUPS` to change it) with its sha256. Then
+`tools/extract/check_backup.py` checks it and writes the result to
+`check.txt`:
 
-`just install-bootloader` takes the same backup first, so the separate step is
-only needed if you want the backup without installing.
+- the file holds all 256 KiB of flash and is not blank;
+- the vector table is sane (stack pointer in RAM, reset vector Thumb code in
+  flash) and its checksum holds, so the ROM would boot it if restored;
+- no code read protection value is set (restoring CRP3 or NO_ISP would lock
+  the ROM drive for good);
+- the sensor power-up script is found and looks like register writes; it
+  is saved as `sensor_init.bin`.
+
+The checks are about the image, not one firmware version, so other stock
+versions should pass; the script is not compared with a known copy. A
+backup of Grim Snek itself is recognised and reported as such.
+
+Take the backup as its own step first, check its output and keep a copy of
+the folder somewhere else too: **never commit or share it**. `just
+install-bootloader` takes another backup anyway; it refuses to install if
+that backup fails the checks, and asks before replacing stock firmware.
+`just force=1 install-bootloader /dev/sdX` skips both.
 
 ## Installing
 
@@ -89,7 +105,7 @@ the **whole** flash, including the sensor script and settings. If Grim Snek
 is already installed, save them first and restore them afterwards:
 
 ```sh
-just backup-persistent              # -> backup/<time>/persistent.bin
+just backup-persistent              # -> <backups>/<time>/persistent.bin
 # ... install the bootloader and flash the app as below, then:
 just restore-persistent             # instead of just sensor-init
 ```
@@ -98,7 +114,7 @@ just restore-persistent             # instead of just sensor-init
 just install-bootloader /dev/sdX    # mouse in ROM USB mass storage, as above
 # unplug, plug in holding the wheel click -> Grim Snek DFU
 just flash-app                      # builds and downloads the firmware
-just sensor-init                    # stores backup/<newest>/sensor_init.bin
+just sensor-init                    # stores the newest backup's sensor_init.bin
 just ctl info
 ```
 

@@ -40,7 +40,8 @@ just build && just test
 Then follow [`docs/boot-and-flash.md`](docs/boot-and-flash.md):
 
 ```sh
-just install-bootloader /dev/sdX   # backs up the stock flash first, then installs
+just backup /dev/sdX               # mouse in the NXP ROM USB drive: back up and check the stock flash
+just install-bootloader /dev/sdX   # backs up again, then asks before installing
 just flash-app                     # mouse plugged in holding the wheel click
 just sensor-init                   # store your own sensor power-up script
 just ctl info
@@ -48,7 +49,7 @@ just ctl info
 
 The sensor power-up script is Razer/PixArt data: it is not in this repo or in
 the firmware image. `just backup` extracts it from your own mouse's stock
-firmware. Without it, everything except pointer motion works and the logo
+firmware, and keeps the backup in `~/.local/share/grim-snek/backups`. Without it, everything except pointer motion works and the logo
 blinks red.
 
 Reinstalling the bootloader later (wheel click + DPI or profile at plug-in
