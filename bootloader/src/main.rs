@@ -24,6 +24,25 @@ const USB_ISP: u32 = 2;
 // can read the final status before USB disconnects.
 const MANIFESTATION_RESTART_DELAY_US: u32 = 250_000;
 
+/// The build text, found in flash by the app (host report 0x08).
+#[used]
+static BOOT_INFO: [u8; grim_boot::BOOT_INFO_LEN] = grim_boot::boot_info(env!("GRIM_SNEK_BUILD"));
+
+/// bcdDevice: major.minor of the Cargo version.
+const fn bcd_version() -> u16 {
+    const fn num(s: &str) -> u16 {
+        let b = s.as_bytes();
+        let (mut i, mut v) = (0, 0u16);
+        while i < b.len() {
+            v = v * 10 + (b[i] - b'0') as u16;
+            i += 1;
+        }
+        v
+    }
+    let (major, minor) = (num(env!("CARGO_PKG_VERSION_MAJOR")), num(env!("CARGO_PKG_VERSION_MINOR")));
+    ((major / 10) << 12) | ((major % 10) << 8) | ((minor / 10) << 4) | (minor % 10)
+}
+
 #[entry]
 fn main() -> ! {
     let peripherals = pac::Peripherals::take().unwrap();
@@ -69,8 +88,11 @@ fn main() -> ! {
     let restart_requested_at = Cell::new(None);
     let mut dfu = DFUClass::new(&bus, ApplicationFlash::new(&restart_requested_at));
     let mut device = UsbDeviceBuilder::new(&bus, UsbVidPid(0x1209, 0x0001))
-        .strings(&[StringDescriptors::default().product("Grim Snek DFU")])
+        .strings(&[StringDescriptors::default()
+            .manufacturer("Grim Snek")
+            .product("Grim Snek DFU")])
         .unwrap()
+        .device_release(bcd_version())
         .build();
 
     loop {

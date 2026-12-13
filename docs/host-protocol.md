@@ -221,12 +221,13 @@ Indices are 0-based on the wire (`da2ctl.py` shows them 1-based).
 
 | ID | Bytes after ID | Access | Contents |
 |---|---|---|---|
-| `0x01` info | 7 | get | protocol version (6), profiles (3), max DPI stages (5), LEDs (3), firmware major, minor, patch |
+| `0x01` info | 7 | get | protocol version (7), profiles (3), max DPI stages (5), LEDs (3), firmware major, minor, patch |
 | `0x02` state | 3 | get/set | active profile, its DPI stage (set: `0xFF` = keep), macro state (get only: 0 empty, 1 recording, 2 playing, 3 paused) |
 | `0x03` command | 1 | set | 1 save now, 2 reload saved settings, 3 restore defaults |
 | `0x04` capabilities | 36 | get | features and ranges; see below. Added in protocol version 5. |
 | `0x05` event | 5 | get, input | see below; sent on the interrupt endpoint on changes, GET returns the current state with no flags. Added in protocol version 5. |
 | `0x06` build | 32 | get | the firmware's `git describe --tags --dirty` text, e.g. `v0.2.0-3-g1a2b3c4-dirty`, NUL padded. Added in protocol version 6. |
+| `0x08` bootloader | 32 | get | the bootloader's build (`git describe` text), NUL padded; empty for a bootloader too old to record it. Added in protocol version 7. |
 | `0x07` diagnostics | 26 | get/set | health and error counters since power-up; see below. A set (any 26 bytes) zeroes the counters. Added in protocol version 6. |
 | `0x10`–`0x12` profile 0–2 | 24 | get/set | see below |
 | `0x18`–`0x1A` profile 0–2 extension | 25 | get/set | lighting, DPI shift, Y CPI; see below. Writing `0x10`–`0x12` keeps the extension and vice versa. Added in protocol version 5. |
@@ -272,7 +273,7 @@ next profile, `0x13` DPI shift (hold; protocol 5), `0x20` macro record
 | Offset | Size | Field |
 |---|---|---|
 | 0 | 1 | protocol version |
-| 1 | 4 | feature bits: 0 profiles + state, 1 profile extension, 2 host LEDs, 3 LED idle, 4 indicators, 5 wheel log, 6 wheel config, 7 sensor orientation, 8 input timing, 9 sensor init, 10 event reports, 11 separate X/Y CPI, 12 macros, 13 screen-relative Y (sensor flag bit 3), 14 build and diagnostics reports, 15 eager mechanical debounce (input flag bit 0) |
+| 1 | 4 | feature bits: 0 profiles + state, 1 profile extension, 2 host LEDs, 3 LED idle, 4 indicators, 5 wheel log, 6 wheel config, 7 sensor orientation, 8 input timing, 9 sensor init, 10 event reports, 11 separate X/Y CPI, 12 macros, 13 screen-relative Y (sensor flag bit 3), 14 build and diagnostics reports, 15 eager mechanical debounce (input flag bit 0), 16 bootloader build report |
 | 5 | 1 | profiles |
 | 6 | 1 | max DPI stages |
 | 7 | 6 | CPI minimum, maximum, step (u16 each) |

@@ -159,6 +159,11 @@ fn main() -> ! {
     let mut dfu_runtime = DfuRuntime::new(&usb_bus);
     let mut ctl = CtlHid::new(&usb_bus, Ctl::new(settings, version()));
     ctl.ctl.build = BUILD;
+    // SAFETY: the bootloader's sector, read-only flash for the whole run.
+    // From word 1: address 0 is a null pointer to Rust, and the record lies
+    // past the vector table anyway.
+    let boot_flash = unsafe { core::slice::from_raw_parts(4 as *const u8, grim_boot::APP_START as usize - 4) };
+    ctl.ctl.boot_build = grim_boot::find_boot_info(boot_flash).unwrap_or("");
     ctl.ctl.diag.reset_cause = reset_cause;
     ctl.ctl.diag.sensor_id = sensor_id;
     ctl.ctl.sensor_init = SensorInitStatus {

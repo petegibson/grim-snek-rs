@@ -82,9 +82,58 @@ pub const ERASE_ALL: [Erase; 2] = [
     Erase::Pages(PAGED_START / PAGE_LEN, PERSIST_START / PAGE_LEN - 1),
 ];
 
+/// Marks the bootloader's build text in its flash, for the app to report.
+pub const BOOT_INFO_MAGIC: &[u8; 8] = b"GRIMBOOT";
+/// Encoded size of [`boot_info`]: magic, length byte, text.
+pub const BOOT_INFO_LEN: usize = 56;
+const BOOT_INFO_TEXT: usize = BOOT_INFO_LEN - BOOT_INFO_MAGIC.len() - 1;
+
+/// The bootloader's build record: [`BOOT_INFO_MAGIC`], the length of
+/// `build` (cut to fit), then `build`, zero padded.
+pub const fn boot_info(build: &str) -> [u8; BOOT_INFO_LEN] {
+    let mut b = [0u8; BOOT_INFO_LEN];
+    let mut i = 0;
+    while i < BOOT_INFO_MAGIC.len() {
+        b[i] = BOOT_INFO_MAGIC[i];
+        i += 1;
+    }
+    let text = build.as_bytes();
+    let n = if text.len() < BOOT_INFO_TEXT { text.len() } else { BOOT_INFO_TEXT };
+    b[8] = n as u8;
+    let mut j = 0;
+    while j < n {
+        b[9 + j] = text[j];
+        j += 1;
+    }
+    b
+}
+
+/// Finds the bootloader's build text in its flash image (`None` for a
+/// bootloader from before it had one).
+pub fn find_boot_info(flash: &[u8]) -> Option<&str> {
+    (0..flash.len().saturating_sub(BOOT_INFO_LEN))
+        .step_by(4)
+        .find(|&i| &flash[i..i + 8] == BOOT_INFO_MAGIC)
+        .and_then(|i| {
+            let n = usize::from(flash[i + 8]).min(BOOT_INFO_TEXT);
+            core::str::from_utf8(&flash[i + 9..i + 9 + n]).ok()
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn boot_info_round_trip() {
+        let mut flash = vec![0xFFu8; 4096];
+        assert_eq!(find_boot_info(&flash), None);
+        let info = boot_info("v0.2.0-3-g1a2b3c4-dirty");
+        flash[1024..1024 + BOOT_INFO_LEN].copy_from_slice(&info);
+        assert_eq!(find_boot_info(&flash), Some("v0.2.0-3-g1a2b3c4-dirty"));
+        let long = "x".repeat(100);
+        assert_eq!(boot_info(&long)[8] as usize, BOOT_INFO_TEXT);
+    }
 
     /// (start, block size, count, attribute) per DfuSe segment.
     fn segments(map: &str) -> (u32, Vec<(u32, u32, char)>) {

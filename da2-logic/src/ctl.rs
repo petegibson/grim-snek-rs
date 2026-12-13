@@ -14,6 +14,7 @@
 //! | 0x05 event  | 5   | get, input | why (state / settings changed), active profile, stage, macro state, DPI shift held |
 //! | 0x06 build  | 32  | get     | firmware build, `git describe` text, NUL padded |
 //! | 0x07 diagnostics | 26 | get/set | health and error counters ([`Diag`]); set clears the counters |
+//! | 0x08 bootloader | 32 | get | bootloader build, `git describe` text, NUL padded (empty: too old to say) |
 //! | 0x10..=0x12 | 24  | get/set | profile 0..=2 (`settings::Profile::encode`) |
 //! | 0x18..=0x1A | 25  | get/set | profile 0..=2 extension (`settings::Profile::encode_ext`) |
 //! | 0x20 led    | 15  | get/set | mode, effect, period (u16), timeout s, brightness, 3 × RGB |
@@ -44,8 +45,8 @@ use crate::wheel_log::{self, WheelLog};
 /// 4: added the LED idle report. 5: capabilities, events, profile
 /// extensions, indicators, sensor orientation, input timing. 6: input
 /// report flags byte (eager mechanical debounce), build and diagnostics
-/// reports.
-pub const PROTOCOL_VERSION: u8 = 6;
+/// reports. 7: bootloader build report.
+pub const PROTOCOL_VERSION: u8 = 7;
 /// Largest report including its ID byte.
 pub const MAX_REPORT: usize = 1 + wheel_log::REPORT_LEN;
 
@@ -57,6 +58,7 @@ pub mod id {
     pub const EVENT: u8 = 0x05;
     pub const BUILD: u8 = 0x06;
     pub const DIAG: u8 = 0x07;
+    pub const BOOTLOADER: u8 = 0x08;
     pub const PROFILE: u8 = 0x10;
     pub const PROFILE_EXT: u8 = 0x18;
     pub const LED: u8 = 0x20;
@@ -102,7 +104,9 @@ pub mod feature {
     pub const DIAGNOSTICS: u32 = 1 << 14;
     /// Input report flag bit 0: eager mechanical debounce (protocol 6).
     pub const EAGER_DEBOUNCE: u32 = 1 << 15;
-    pub const ALL: u32 = (1 << 16) - 1;
+    /// Bootloader build report 0x08 (protocol 7).
+    pub const BOOTLOADER_INFO: u32 = 1 << 16;
+    pub const ALL: u32 = (1 << 17) - 1;
 }
 
 /// Flags in byte 0 of the event report: why it was sent.
@@ -169,6 +173,7 @@ pub const REPORT_DESCRIPTOR: &[u8] = &[
     0x85, id::EVENT, 0x95, EVENT_LEN as u8, 0x09, 0x05, 0x81, 0x02, // input
     0x85, id::BUILD, 0x95, BUILD_LEN as u8, 0x09, 0x06, 0xB1, 0x02,
     0x85, id::DIAG, 0x95, DIAG_LEN as u8, 0x09, 0x07, 0xB1, 0x02,
+    0x85, id::BOOTLOADER, 0x95, BUILD_LEN as u8, 0x09, 0x08, 0xB1, 0x02,
     0x85, id::PROFILE_EXT, 0x95, PROFILE_EXT_LEN as u8, 0x09, 0x18, 0xB1, 0x02,
     0x85, id::PROFILE_EXT + 1, 0x95, PROFILE_EXT_LEN as u8, 0x09, 0x19, 0xB1, 0x02,
     0x85, id::PROFILE_EXT + 2, 0x95, PROFILE_EXT_LEN as u8, 0x09, 0x1A, 0xB1, 0x02,
@@ -347,6 +352,8 @@ pub struct Ctl {
     pub diag: Diag,
     /// Firmware build (`git describe`), for report 0x06.
     pub build: &'static str,
+    /// Bootloader build, for report 0x08 (empty if unknown).
+    pub boot_build: &'static str,
     sensor_buf: [u8; SENSOR_MAX_BYTES],
     pending: Pending,
     version: [u8; 3],
@@ -372,6 +379,7 @@ impl Ctl {
             sensor_init: SensorInitStatus::default(),
             diag: Diag::default(),
             build: "",
+            boot_build: "",
             sensor_buf: [0; SENSOR_MAX_BYTES],
             pending: Pending::default(),
             version,
@@ -441,8 +449,8 @@ impl Ctl {
                 body[..EVENT_LEN].copy_from_slice(&self.event_report(0)[1..]);
                 EVENT_LEN
             }
-            id::BUILD => {
-                let b = self.build.as_bytes();
+            id::BUILD | id::BOOTLOADER => {
+                let b = if rid == id::BUILD { self.build } else { self.boot_build }.as_bytes();
                 let n = b.len().min(BUILD_LEN);
                 body[..BUILD_LEN].fill(0);
                 body[..n].copy_from_slice(&b[..n]);
@@ -729,7 +737,7 @@ mod tests {
             }
             i += 1;
         }
-        assert_eq!(seen, 21);
+        assert_eq!(seen, 22);
     }
 
     #[test]
@@ -961,6 +969,9 @@ mod tests {
         assert_eq!(r.len(), 1 + BUILD_LEN);
         assert_eq!(&r[1..24], b"v0.2.0-3-gabcdef1-dirty");
         assert!(r[24..].iter().all(|&b| b == 0));
+        assert!(get(&mut c, id::BOOTLOADER)[1..].iter().all(|&b| b == 0));
+        c.boot_build = "v0.2.0";
+        assert_eq!(&get(&mut c, id::BOOTLOADER)[1..8], b"v0.2.0\0");
         c.diag.reset_cause = reset::WATCHDOG;
         c.diag.failed_starts = 2;
         c.diag.set_status(status::SENSOR_UP, true);

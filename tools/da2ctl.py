@@ -51,12 +51,12 @@ ID_PROFILE_EXT, PROFILE_EXT_LEN = 0x18, 25
 ID_INDICATORS, INDICATORS_LEN = 0x22, 4
 ID_SENSOR, SENSOR_LEN = 0x32, 3
 ID_INPUT = 0x33
-ID_BUILD, BUILD_LEN, ID_DIAG, DIAG_LEN = 0x06, 32, 0x07, 26
+ID_BUILD, BUILD_LEN, ID_DIAG, DIAG_LEN, ID_BOOTLOADER = 0x06, 32, 0x07, 26, 0x08
 RESET_CAUSES = ["power-on", "reset pin", "watchdog", "brown-out", "software"]
 RATES = {1000: 1, 500: 2, 250: 4, 125: 8}
 FEATURES = ["profiles", "profile-ext", "host-led", "led-idle", "indicators", "wheel-log",
             "wheel-config", "sensor", "input", "sensor-init", "events", "xy-cpi", "macros", "screen-y",
-            "diagnostics", "eager-debounce"]
+            "diagnostics", "eager-debounce", "bootloader-info"]
 LEN = {ID_INFO: 7, ID_STATE: 3, ID_COMMAND: 1, ID_LED: 15}
 PROFILE_LEN = 24
 NUM_PROFILES = 3
@@ -239,13 +239,22 @@ def show_input(r):
           f"mechanical buttons: {mech}")
 
 
+def builds(dev):
+    """(firmware build, bootloader build) text; protocol 6 and 7."""
+    text = lambda r: dev.get(r, BUILD_LEN).rstrip(b"\0").decode(errors="replace")
+    proto = protocol(dev)
+    fw = text(ID_BUILD) if proto >= 6 else "?"
+    boot = (text(ID_BOOTLOADER) or "older, no version") if proto >= 7 else "?"
+    return fw, boot
+
+
 def show_diag(build, d):
     cause = ", ".join(n for b, n in enumerate(RESET_CAUSES) if d[0] >> b & 1) or "unknown"
     up = struct.unpack_from("<I", d, 4)[0]
     (s_err, s_restart, l_err, l_restart, saves, save_fail, max_tick, long_ticks,
      wakeups) = struct.unpack_from("<9H", d, 8)
     flag = lambda bit: "yes" if d[1] & bit else "no"
-    print(f"build {build}")
+    print(f"build {build[0]}, bootloader {build[1]}")
     print(f"up {up // 3600}h{up // 60 % 60:02}m{up % 60:02}s; last reset: {cause}; "
           f"failed starts before this run: {d[3]}")
     print(f"sensor: running {flag(1)}, product ID 0x{d[2]:02x}, {s_err} errors, {s_restart} restarts")
@@ -506,9 +515,8 @@ def main():
     if args.cmd == "info":
         info = dev.get(ID_INFO, LEN[ID_INFO])
         active, stage, macro = dev.get(ID_STATE, LEN[ID_STATE])
-        build = ""
-        if info[0] >= 6:
-            build = " (" + dev.get(ID_BUILD, BUILD_LEN).rstrip(b"\0").decode(errors="replace") + ")"
+        fw, boot = builds(dev)
+        build = f" ({fw}; bootloader {boot})" if info[0] >= 6 else ""
         print(f"firmware {info[4]}.{info[5]}.{info[6]}{build}, protocol {info[0]}, macro {MACRO_STATES[macro]}")
         for i in range(info[1]):
             ext = dev.get(ID_PROFILE_EXT + i, PROFILE_EXT_LEN) if info[0] >= 5 else None
@@ -636,8 +644,7 @@ def main():
             sys.exit("diag needs firmware with protocol 6")
         if args.clear:
             dev.set(ID_DIAG, bytes(DIAG_LEN))
-        build = dev.get(ID_BUILD, BUILD_LEN).rstrip(b"\0").decode(errors="replace")
-        show_diag(build, dev.get(ID_DIAG, DIAG_LEN))
+        show_diag(builds(dev), dev.get(ID_DIAG, DIAG_LEN))
     elif args.cmd in ("indicators", "sensor", "input", "caps", "watch"):
         if dev.get(ID_INFO, LEN[ID_INFO])[0] < 5:
             sys.exit(f"{args.cmd} needs firmware with protocol 5")
