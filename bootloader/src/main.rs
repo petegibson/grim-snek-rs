@@ -28,20 +28,6 @@ const MANIFESTATION_RESTART_DELAY_US: u32 = 250_000;
 #[used]
 static BOOT_INFO: [u8; grim_boot::BOOT_INFO_LEN] = grim_boot::boot_info(env!("GRIM_SNEK_BUILD"));
 
-/// bcdDevice: major.minor of the Cargo version.
-const fn bcd_version() -> u16 {
-    const fn num(s: &str) -> u16 {
-        let b = s.as_bytes();
-        let (mut i, mut v) = (0, 0u16);
-        while i < b.len() {
-            v = v * 10 + (b[i] - b'0') as u16;
-            i += 1;
-        }
-        v
-    }
-    let (major, minor) = (num(env!("CARGO_PKG_VERSION_MAJOR")), num(env!("CARGO_PKG_VERSION_MINOR")));
-    ((major / 10) << 12) | ((major % 10) << 8) | ((minor / 10) << 4) | (minor % 10)
-}
 
 #[entry]
 fn main() -> ! {
@@ -92,7 +78,11 @@ fn main() -> ! {
             .manufacturer("Grim Snek")
             .product("Grim Snek DFU")])
         .unwrap()
-        .device_release(bcd_version())
+        .device_release(grim_boot::bcd_version(
+            env!("CARGO_PKG_VERSION_MAJOR"),
+            env!("CARGO_PKG_VERSION_MINOR"),
+            env!("CARGO_PKG_VERSION_PATCH"),
+        ))
         .build();
 
     loop {

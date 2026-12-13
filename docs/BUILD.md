@@ -63,7 +63,7 @@ workspace `Cargo.toml`, report `0x01`) and its build, the output of
 `git describe --tags --dirty` at build time (report `0x06`, e.g.
 `v0.2.0-3-g1a2b3c4-dirty`; `da2ctl.py info` and `diag` show it). The
 bootloader records its own build in its flash, where the app finds it
-(report `0x08`), and reports major.minor as its USB `bcdDevice`. To
+(report `0x08`), and both report the version as their USB `bcdDevice` (BCD `0xJJMN`: 0.2.0 shows as `0.20` in lsusb). To
 release, bump the Cargo version, commit, and tag that commit
 `v<version>`. The MCU build warns while the latest tag does not match the
 Cargo version, and when there is no tag. The build string is refreshed

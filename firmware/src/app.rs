@@ -182,6 +182,11 @@ fn main() -> ! {
         .max_power(config::USB_MAX_POWER_MA)
         .unwrap()
         .supports_remote_wakeup(true)
+        .device_release(grim_boot::bcd_version(
+            env!("CARGO_PKG_VERSION_MAJOR"),
+            env!("CARGO_PKG_VERSION_MINOR"),
+            env!("CARGO_PKG_VERSION_PATCH"),
+        ))
         .device_class(0)
         .build();
 

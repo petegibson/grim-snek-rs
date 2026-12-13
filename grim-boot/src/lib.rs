@@ -118,6 +118,31 @@ pub fn mass_erase<E>(
     pending.map_or(Ok(()), run)
 }
 
+/// USB `bcdDevice` for a version, as Cargo's `CARGO_PKG_VERSION_MAJOR`,
+/// `_MINOR` and `_PATCH` give it: BCD `0xJJMN` (the USB convention, as in
+/// `bcdUSB` 0x0110 = 1.1.0), so 0.2.0 is `0x0020` and lsusb shows `0.20`.
+/// Minor and patch above 9 show as 9.
+pub const fn bcd_version(major: &str, minor: &str, patch: &str) -> u16 {
+    const fn num(s: &str) -> u16 {
+        let b = s.as_bytes();
+        let (mut i, mut v) = (0, 0u16);
+        while i < b.len() {
+            v = v * 10 + (b[i] - b'0') as u16;
+            i += 1;
+        }
+        v
+    }
+    const fn digit(v: u16) -> u16 {
+        if v > 9 {
+            9
+        } else {
+            v
+        }
+    }
+    let major = num(major) % 100;
+    ((major / 10) << 12) | ((major % 10) << 8) | (digit(num(minor)) << 4) | digit(num(patch))
+}
+
 /// Marks the bootloader's build text in its flash, for the app to report.
 pub const BOOT_INFO_MAGIC: &[u8; 8] = b"GRIMBOOT";
 /// Encoded size of [`boot_info`]: magic, length byte, text.
@@ -159,6 +184,14 @@ pub fn find_boot_info(flash: &[u8]) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bcd_versions() {
+        assert_eq!(bcd_version("0", "2", "0"), 0x0020);
+        assert_eq!(bcd_version("1", "1", "0"), 0x0110);
+        assert_eq!(bcd_version("12", "3", "4"), 0x1234);
+        assert_eq!(bcd_version("1", "12", "0"), 0x0190);
+    }
 
     #[test]
     fn boot_info_round_trip() {
