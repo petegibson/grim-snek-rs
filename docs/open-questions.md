@@ -11,7 +11,7 @@
 | 7 | Is P0_15 the sensor NRESET? | Trace to sensor |
 | 8 | Regulators `1K811` / `1KP7E`: output voltages | Meter |
 | 9 | ~~Sensor axis orientation and sign; wheel direction sign~~ | **Resolved:** no swap or inversion on the DeathAdder V2; orientation and wheel direction are settings (`host-protocol.md`) |
-| 10 | PAW3399 resolution/lift registers match PAW3395? Separate Y resolution (0x4A/0x4B) now used for per-stage Y CPI | Partly resolved (see `sensor.md` "Register facts and sources"): two independent MIT drivers (one for PAW3399) agree on resolution 0x47–0x4B = CPI/50. Lift config (banked 0x4E) not used. Confirm on hardware that DPI changes take effect |
+| 10 | PAW3399 resolution/lift registers match PAW3395? Separate Y resolution (0x4A/0x4B) now used for per-stage Y CPI | Partly resolved (see `sensor.md` "Register facts and sources"): two independent MIT drivers (one for PAW3399) agree on resolution 0x47–0x4B = CPI/50. Separate X/Y resolution verified on hardware (Y CPI changes vertical speed independently). Lift config (banked 0x4E) not used. Still to do: measure that the CPI matches (e.g. 100 mm reads 100 mm with `da2ctl.py motion`) |
 | 11 | ISET resistor value (sets LED IMAX) | Read resistor; keep scaling conservative until known |
 | 12 | ~~Exact USB-ISP `firmware.bin` write semantics on LPC51U68~~ | **Resolved:** delete `firmware.bin`, then copy the new file (`just install-bootloader`) |
 

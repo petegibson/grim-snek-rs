@@ -126,7 +126,7 @@ Sources:
 | Motion_Burst | reg 0x16, no pre-write; tSRAD then read; 6 of 12 bytes read | AIALRA, KIRL (DS3360's "write Motion_Burst first" step is PMW336x-only) — confirmed |
 | Burst layout | Motion, Observation, ΔX_L, ΔX_H, ΔY_L, ΔY_H, SQUAL, RawSum, RawMax, RawMin, Shutter_U, Shutter_L | DS3360, AIALRA — confirmed |
 | Motion bits | bit 7 MOT, bit 3 Lift_Stat, bits 1:0 OP_Mode | DS3360, AIALRA — confirmed for PAW3399 |
-| Resolution | 0x48/0x49 X lo/hi, 0x4A/0x4B Y lo/hi, value = CPI/50, latch 0x47 = 0x01 | AIALRA + KIRL agree — likely (no PixArt doc) |
+| Resolution | 0x48/0x49 X lo/hi, 0x4A/0x4B Y lo/hi, value = CPI/50, latch 0x47 = 0x01 | AIALRA + KIRL agree (no PixArt doc). **Verified on hardware:** the Y registers set Y on their own (Y 400 vs X 1600 visibly slows vertical motion); exact CPI accuracy not yet measured (`da2ctl.py motion`) |
 | RES_Mod | MOTION_CTRL 0x5C bit 1: 0 = X value used for both axes | AIALRA, KIRL — likely; irrelevant since we write X and Y |
 | CPI range | 50..20 000 (PAW3399) | AIALRA range check — likely |
 | Ripple control | 0x5A bit 7, enabled ≥ 9000 CPI by AIALRA | not implemented (stages ≤ 6400) |
