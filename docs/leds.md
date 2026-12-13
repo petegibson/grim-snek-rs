@@ -27,7 +27,7 @@ below.
 | `00h`     | Shutdown        | D0: 0 = software shutdown, 1 = normal             |
 | `04h–0Fh` | PWM OUT1–OUT12  | 8-bit duty                                         |
 | `13h`     | Update          | write `0x00` to latch PWM + LED control registers  |
-| `17h–22h` | LED control 1–12| bits 5:0 SL current scaling; `0x10` = IMAX; other bits per datasheet (channel enable) |
+| `17h–22h` | LED control 1–12| bits 5:0 SL: `0x10` IMAX, `0x11` 11/12, `0x12` 9/12, `0x13` 7/12, `0x00` off; other values not allowed (datasheet Rev. C table 5) |
 | `26h`     | Global control  | G_EN: 0 = normal, 1 = all LEDs off                 |
 | `27h`     | Output freq     | PWM 24 kHz (default) / 3.6 kHz                     |
 | `2Fh`     | Reset           | write `0x00` → all registers to default            |
@@ -55,3 +55,24 @@ Found by lighting one output at a time on the test mouse:
 
 OUT10–OUT12 light nothing and are treated as unconnected (leave their LED
 control registers at 0). Enable only OUT1–OUT9 in step 4.
+
+## Smooth low brightness
+
+The 8-bit PWM makes big steps at the low end (1 → 2 doubles the light).
+The firmware keeps every LED at 16 bits until the end and then
+(`da2-logic/src/dither.rs`):
+
+1. combines PWM with the current scaling above, so PWM × 12, 11, 9 or 7
+   twelfths of IMAX gives levels between the PWM steps (between 1 and 2:
+   1.17, 1.5, 1.83). PWM and LED control latch together on the update
+   write, so a change of both is clean;
+2. dithers between the two nearest such levels, a frame every 2 ms, the
+   duty kept to eighths (quarters next to off) so the pattern repeats at
+   62 Hz or faster, between levels at most ~30% apart. A level that is
+   reachable exactly does not dither.
+
+A frame (PWM, LED control when it changed, update) is up to 31 bytes, about
+0.7 ms at 400 kHz, the driver's limit. It goes out without blocking
+(`I2cMaster::start_write` / `poll`, a byte per main-loop pass), so the 1 ms
+tick is not delayed: measured longest tick 544 µs while dithering, none
+over 1 ms.

@@ -62,6 +62,33 @@ pub enum Error<E> {
     BadMap,
 }
 
+const FRAME_MAX: usize = 2 * (1 + NUM_CHANNELS) + 2;
+
+/// Register writes for one LED frame ([`Is31fl3206::encode_outputs`]), each
+/// its own I2C write to [`ADDR`].
+pub struct Frame {
+    buf: [u8; FRAME_MAX],
+    ends: [usize; 3],
+    n: usize,
+}
+
+impl Frame {
+    fn push(&mut self, reg: u8, data: &[u8]) {
+        let start = if self.n == 0 { 0 } else { self.ends[self.n - 1] };
+        self.buf[start] = reg;
+        self.buf[start + 1..start + 1 + data.len()].copy_from_slice(data);
+        self.ends[self.n] = start + 1 + data.len();
+        self.n += 1;
+    }
+
+    pub fn messages(&self) -> impl Iterator<Item = &[u8]> {
+        (0..self.n).map(|i| {
+            let start = if i == 0 { 0 } else { self.ends[i - 1] };
+            &self.buf[start..self.ends[i]]
+        })
+    }
+}
+
 pub struct Is31fl3206<I2C, P, D> {
     i2c: I2C,
     sdb: P,
@@ -151,29 +178,61 @@ impl<I2C: I2c, P: OutputPin, D: DelayNs> Is31fl3206<I2C, P, D> {
         Ok(())
     }
 
-    /// Sets every output's PWM and current scaling (`crate::dither`), zone
-    /// `i` from `out[i]`, and latches both together. The LED control
-    /// registers are only rewritten when they change; an output that is
-    /// off keeps its scaling, so dithering to and from off does not touch
-    /// them.
-    pub fn set_outputs(&mut self, out: &[[crate::dither::Out; 3]]) -> Result<(), Error<I2C::Error>> {
+    /// The register writes that set every output's PWM and current
+    /// scaling (`crate::dither`), zone `i` from `out[i]`, and latch both
+    /// together, for the caller to send (e.g. without blocking). The LED
+    /// control registers are only included when they change; an output
+    /// that is off keeps its scaling, so dithering to and from off does
+    /// not touch them. If the frame is not sent, call
+    /// [`Self::forget_ctrl`].
+    pub fn encode_outputs(&mut self, out: &[[crate::dither::Out; 3]]) -> Result<Frame, Error<I2C::Error>> {
         self.per_channel([0; 3])?; // validates the map
         let mut ctrl = self.ctrl.unwrap_or([0; NUM_CHANNELS]);
-        let mut pwm = [0u8; 1 + NUM_CHANNELS];
-        pwm[0] = reg::PWM_BASE;
+        let mut pwm = [0u8; NUM_CHANNELS];
         for (i, m) in self.zones.iter().enumerate() {
             let o = out.get(i).copied().unwrap_or_default();
             for (n, o) in [m.r, m.g, m.b].into_iter().zip(o) {
-                let n = n as usize;
+                let n = n as usize - 1;
                 pwm[n] = o.pwm;
-                if o.pwm != 0 || ctrl[n - 1] == 0 {
-                    ctrl[n - 1] = o.ctrl;
+                if o.pwm != 0 || ctrl[n] == 0 {
+                    ctrl[n] = o.ctrl;
                 }
             }
         }
-        self.write_ctrl(ctrl)?;
-        self.write(&pwm)?;
-        self.write(&[reg::UPDATE, 0x00])
+        let mut f = Frame {
+            buf: [0; FRAME_MAX],
+            ends: [0; 3],
+            n: 0,
+        };
+        if self.ctrl != Some(ctrl) {
+            f.push(reg::LED_CTRL_BASE, &ctrl);
+            self.ctrl = Some(ctrl);
+        }
+        f.push(reg::PWM_BASE, &pwm);
+        f.push(reg::UPDATE, &[0x00]);
+        Ok(f)
+    }
+
+    /// The last LED control write may not have arrived: rewrite next time.
+    pub fn forget_ctrl(&mut self) {
+        self.ctrl = None;
+    }
+
+    /// The bus, e.g. to send an [`Self::encode_outputs`] frame.
+    pub fn i2c_mut(&mut self) -> &mut I2C {
+        &mut self.i2c
+    }
+
+    /// [`Self::encode_outputs`], sent at once.
+    pub fn set_outputs(&mut self, out: &[[crate::dither::Out; 3]]) -> Result<(), Error<I2C::Error>> {
+        let f = self.encode_outputs(out)?;
+        for m in f.messages() {
+            if let Err(e) = self.write(m) {
+                self.forget_ctrl();
+                return Err(e);
+            }
+        }
+        Ok(())
     }
 
     /// Sets every zone to the colour (scaled by the brightness) and latches it.

@@ -19,6 +19,7 @@ use defmt_rtt as _;
 use embedded_hal::delay::DelayNs;
 use embedded_hal::digital::OutputPin;
 use embedded_hal::spi::SpiDevice;
+use lpc51u68_hal::i2c::Poll;
 use lpc51u68_hal::{clocks, pac, spi, timer, usb};
 use usb_device::device::{StringDescriptors, UsbDeviceBuilder, UsbDeviceState, UsbVidPid};
 use usbd_hid::hid_class::{
@@ -45,6 +46,9 @@ const SENSOR_RESTART_MS: u32 = 100;
 /// Running this long counts as a healthy start, for the bootloader's
 /// crash-loop fallback (ms).
 const HEALTHY_AFTER_MS: u32 = 5000;
+/// Give up on an LED frame still going out after this long (ms; one takes
+/// under 1 ms of bus time).
+const LED_TX_TIMEOUT_MS: u32 = 5;
 /// Firmware build, from `git describe` (`build.rs`).
 const BUILD: &str = env!("GRIM_SNEK_BUILD");
 
@@ -214,7 +218,16 @@ fn main() -> ! {
     let mut next_tick = timer::now_us().wrapping_add(1000);
     let mut next_wheel = timer::now_us();
 
+    // LED frames go out without blocking, a byte per loop pass when the
+    // bus is ready (the tick only pauses them): ms the current one started.
+    let mut led_tx_at: Option<u32> = None;
+    let mut led_tx_failed = false;
+
     loop {
+        if let Poll::Done(r) = leds.i2c_mut().poll() {
+            led_tx_at = None;
+            led_tx_failed |= r.is_err();
+        }
         usb_dev.poll(&mut [&mut hid, &mut dfu_runtime, &mut ctl]);
         dfu_runtime.reset_if_requested();
 
@@ -380,8 +393,25 @@ fn main() -> ! {
             }
         }
 
-        // --- LEDs: health, then this frame
-        match led_health.due(ms) {
+        // --- LEDs: the last frame, health, then this frame
+        if led_tx_at.is_some_and(|at| ms.wrapping_sub(at) > LED_TX_TIMEOUT_MS) {
+            leds.i2c_mut().abort();
+            led_tx_at = None;
+            led_tx_failed = true;
+        }
+        if core::mem::take(&mut led_tx_failed) {
+            defmt::warn!("LED driver write failed");
+            bump(&mut ctl.ctl.diag.led_errors);
+            led_health.failed(ms);
+            leds.forget_ctrl();
+            mouse.leds_lost();
+        }
+        // Checks wait for the bus (they stay due); a restart takes it.
+        let led_due = match led_health.due(ms) {
+            Some(Action::Check) if led_tx_at.is_some() => None,
+            due => due,
+        };
+        match led_due {
             Some(Action::Check) => {
                 let good = leds.ping().is_ok();
                 if !good {
@@ -392,6 +422,8 @@ fn main() -> ! {
             Some(Action::Restart) => {
                 bump(&mut ctl.ctl.diag.led_restarts);
                 watchdog::feed();
+                leds.i2c_mut().abort();
+                led_tx_at = None;
                 let good = leds.init().is_ok();
                 if !good {
                     bump(&mut ctl.ctl.diag.led_errors);
@@ -403,13 +435,20 @@ fn main() -> ! {
         }
         let sensor_missing = sensor_script.is_none() || !sensor_health.is_up();
         if let Some(out) = mouse.leds(&mut ctl.ctl, ms, sensor_missing) {
-            if !led_health.is_up() {
+            if !led_health.is_up() || led_tx_at.is_some() {
+                // Down, or the last frame is still going out: try again
+                // next dither tick.
                 mouse.leds_lost();
-            } else if leds.set_outputs(&out).is_err() {
-                defmt::warn!("LED driver write failed");
-                bump(&mut ctl.ctl.diag.led_errors);
-                led_health.failed(ms);
-                mouse.leds_lost();
+            } else {
+                let sent = leds
+                    .encode_outputs(&out)
+                    .ok()
+                    .and_then(|f| leds.i2c_mut().start_write(is31fl3206::ADDR, f.messages()).ok());
+                if sent.is_some() {
+                    led_tx_at = Some(ms);
+                } else {
+                    led_tx_failed = true;
+                }
             }
         }
 

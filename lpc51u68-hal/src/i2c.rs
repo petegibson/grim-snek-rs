@@ -1,5 +1,7 @@
 //! Flexcomm I2C master (UM11071 ch. 24), polled, with an embedded-hal 1.0
-//! [`I2c`] implementation.
+//! [`I2c`] implementation, and non-blocking writes ([`I2cMaster::start_write`],
+//! [`I2cMaster::poll`]): while the master waits for its next byte it holds
+//! SCL low, so the bus simply pauses between polls.
 
 use crate::pac;
 use crate::syscon::{self, FlexcommClock, Periph};
@@ -51,8 +53,48 @@ impl i2c::Error for Error {
     }
 }
 
+/// Room for the messages of one non-blocking write, in bytes.
+pub const WRITE_MAX: usize = 48;
+/// Messages per non-blocking write.
+pub const WRITE_MSGS: usize = 4;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    /// Waiting for the bus to be idle, then START the next message.
+    Start,
+    /// Sending the message's bytes; then STOP.
+    Send,
+    /// STOP sent; waiting for idle.
+    Stop,
+}
+
+/// A non-blocking write in progress.
+#[derive(Clone, Copy)]
+struct Tx {
+    addr: u8,
+    buf: [u8; WRITE_MAX],
+    /// End of each message in `buf`.
+    ends: [u8; WRITE_MSGS],
+    msgs: u8,
+    msg: u8,
+    pos: u8,
+    phase: Phase,
+    err: Option<Error>,
+}
+
+/// State of a non-blocking write ([`I2cMaster::poll`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Poll {
+    /// None in progress.
+    Idle,
+    Busy,
+    /// Just finished.
+    Done(Result<(), Error>),
+}
+
 pub struct I2cMaster {
     rb: &'static pac::i2c0::RegisterBlock,
+    tx: Option<Tx>,
 }
 
 impl I2cMaster {
@@ -73,7 +115,129 @@ impl I2cMaster {
         // MSTSCLLOW (bits 2:0) = 4 -> 6 clocks; MSTSCLHIGH (bits 6:4) = 2 -> 4 clocks.
         rb.msttime().write(|w| unsafe { w.bits(4 | (2 << 4)) });
         rb.cfg().write(|w| unsafe { w.bits(CFG_MSTEN) });
-        Self { rb }
+        Self { rb, tx: None }
+    }
+
+    /// Starts writing `msgs` to `addr`, each message its own START…STOP;
+    /// [`Self::poll`] carries it on. `Err(Error::Bus)` if a write is still in
+    /// progress or the messages do not fit ([`WRITE_MAX`], [`WRITE_MSGS`]).
+    pub fn start_write<'a>(
+        &mut self,
+        addr: u8,
+        msgs: impl IntoIterator<Item = &'a [u8]>,
+    ) -> Result<(), Error> {
+        if self.tx.is_some() {
+            return Err(Error::Bus);
+        }
+        let mut tx = Tx {
+            addr,
+            buf: [0; WRITE_MAX],
+            ends: [0; WRITE_MSGS],
+            msgs: 0,
+            msg: 0,
+            pos: 0,
+            phase: Phase::Start,
+            err: None,
+        };
+        let mut end = 0;
+        for m in msgs {
+            if usize::from(tx.msgs) == WRITE_MSGS || end + m.len() > WRITE_MAX {
+                return Err(Error::Bus);
+            }
+            tx.buf[end..end + m.len()].copy_from_slice(m);
+            end += m.len();
+            tx.ends[usize::from(tx.msgs)] = end as u8;
+            tx.msgs += 1;
+        }
+        if tx.msgs > 0 {
+            self.tx = Some(tx);
+        }
+        Ok(())
+    }
+
+    /// A non-blocking write is in progress.
+    pub fn busy(&self) -> bool {
+        self.tx.is_some()
+    }
+
+    /// Gives up on the non-blocking write in progress, if any.
+    pub fn abort(&mut self) {
+        if self.tx.take().is_some() {
+            self.ctl(MSTCTL_STOP);
+        }
+    }
+
+    /// Carries a non-blocking write on by at most one step; call often.
+    pub fn poll(&mut self) -> Poll {
+        let Some(mut tx) = self.tx.take() else {
+            return Poll::Idle;
+        };
+        let st = self.rb.stat().read().bits();
+        let fatal = if st & STAT_MSTARBLOSS != 0 {
+            Some(Error::ArbitrationLoss)
+        } else if st & STAT_MSTSTSTPERR != 0 {
+            Some(Error::Bus)
+        } else {
+            None
+        };
+        if let Some(e) = fatal {
+            self.rb
+                .stat()
+                .write(|w| unsafe { w.bits(STAT_MSTARBLOSS | STAT_MSTSTSTPERR) });
+            self.ctl(MSTCTL_STOP);
+            return Poll::Done(Err(e));
+        }
+        if st & STAT_MSTPENDING == 0 {
+            self.tx = Some(tx);
+            return Poll::Busy;
+        }
+        let state = (st >> STAT_MSTSTATE_SHIFT) & 0x7;
+        match (tx.phase, state) {
+            (Phase::Start, ST_IDLE) => {
+                self.rb
+                    .mstdat()
+                    .write(|w| unsafe { w.bits(u32::from(tx.addr) << 1) });
+                self.ctl(MSTCTL_START);
+                tx.phase = Phase::Send;
+            }
+            (Phase::Send, ST_TX_READY) => {
+                if tx.pos < tx.ends[usize::from(tx.msg)] {
+                    let b = tx.buf[usize::from(tx.pos)];
+                    self.rb.mstdat().write(|w| unsafe { w.bits(u32::from(b)) });
+                    self.ctl(MSTCTL_CONTINUE);
+                    tx.pos += 1;
+                } else {
+                    self.ctl(MSTCTL_STOP);
+                    tx.phase = Phase::Stop;
+                }
+            }
+            (Phase::Send, ST_NACK_ADDR | ST_NACK_DATA) => {
+                tx.err = Some(if state == ST_NACK_ADDR {
+                    Error::NackAddress
+                } else {
+                    Error::NackData
+                });
+                self.ctl(MSTCTL_STOP);
+                tx.phase = Phase::Stop;
+            }
+            (Phase::Stop, ST_IDLE) => {
+                tx.msg += 1;
+                if let Some(e) = tx.err {
+                    return Poll::Done(Err(e));
+                }
+                if tx.msg == tx.msgs {
+                    return Poll::Done(Ok(()));
+                }
+                tx.pos = tx.ends[usize::from(tx.msg - 1)];
+                tx.phase = Phase::Start;
+            }
+            _ => {
+                self.ctl(MSTCTL_STOP);
+                return Poll::Done(Err(Error::Bus));
+            }
+        }
+        self.tx = Some(tx);
+        Poll::Busy
     }
 
     fn wait(&self) -> Result<u32, Error> {
@@ -171,6 +335,9 @@ impl ErrorType for I2cMaster {
 
 impl I2c for I2cMaster {
     fn transaction(&mut self, address: u8, operations: &mut [Operation<'_>]) -> Result<(), Error> {
+        if self.tx.is_some() {
+            return Err(Error::Bus);
+        }
         let r = self.run(address, operations);
         if r != Err(Error::Timeout) {
             self.stop();
