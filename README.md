@@ -14,6 +14,9 @@ with or endorsed by Razer.
   (fade to off or a dim glow; ignores desk vibration).
 - Scroll wheel decoder that learns the encoder's detent positions
   (configurable for other encoders).
+- Recovers by itself: a watchdog, and the sensor and LED driver are
+  restarted if they stop answering; a diagnostics report counts what
+  happened. A click (or deliberate movement) wakes a sleeping PC.
 - USB DFU bootloader: firmware updates with `dfu-util`, with button-chord
   recovery into DFU or the NXP ROM's USB drive.
 - `tools/da2ctl.py` to configure it all from Linux; the protocol is

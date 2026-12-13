@@ -72,7 +72,12 @@ buttons are optical and report at once, then ignore changes for the
 *lockout* (default 1 ms, 0–30). The other buttons are mechanical: a
 press must be stable for *press* ms (default 3) and a release for
 *release* ms (default 5), each 1–30. Raise them if a worn switch
-double-clicks; each ms adds that much latency.
+double-clicks; each ms adds that much latency. Alternatively the
+mechanical buttons can be **eager** (`da2ctl.py input --mechanical
+eager`, protocol 6): they report the first edge at once, like the optical
+ones, and then ignore changes for *press* ms after a press and *release*
+ms after a release while the contacts bounce. That removes the delay, but
+a single noise spike counts as a click.
 
 **Macro (profile 3).**
 * Hold the rear side button and click: left, right, middle and the side
@@ -144,14 +149,19 @@ clicks) always reach the PC.
 
 **Saving.** Settings (all profiles with their extensions, the active
 profile, each profile's current DPI stage, and the wheel, LED idle,
-indicator, sensor and input settings) are written to flash 2 s after the
-last change, only if they differ from what is saved. Storage is a ring of 32 × 256-byte pages
+indicator, sensor and input settings) are written to flash at least 2 s
+after the last change, once the mouse has been still (no motion, clicks
+or scrolling) for 1 s, so the few milliseconds the write takes never stall
+it mid-movement; after 60 s of constant use they are written anyway. They
+are also written at once when the PC suspends the mouse or a host sends
+*save now*, and only if they differ from what is saved. Storage is a ring of 32 × 256-byte pages
 at `0x3E000–0x3FFFF` (last 8 KiB); each save writes the next page with a
 CRC and sequence number, so a power cut mid-write falls back to the
 previous save. Saves from older firmware still load, with defaults for
 what they lack: page format 1 has no wheel settings, format 2 no LED idle
 setting, format 3 no profile extensions, indicators, sensor or input
-settings (the profile lighting then follows the profile colour). App updates over DFU only erase the sectors the image
+settings (the profile lighting then follows the profile colour), format 4
+no input flags. App updates over DFU only erase the sectors the image
 covers and leave settings alone; a DFU mass erase resets them to defaults.
 
 ## USB
@@ -165,13 +175,28 @@ usage page.
 
 Access without root needs a udev rule: `udev/70-grim-snek.rules`.
 
+**Suspend and remote wakeup.** The mouse supports USB remote wakeup: when
+the PC allows it, a click, a wheel step or deliberate movement (beyond the
+LED idle *wake distance*, so vibration does not count) wakes a sleeping
+PC, or a mouse that the OS suspended to save power. While suspended the
+LEDs are off; if the PC does not allow wakeup, the sensor is shut down
+too, and powers up again 0.2 s after the resume. On Linux, wakeup from
+system sleep follows `/sys/bus/usb/devices/<dev>/power/wakeup`.
+
+**Self-recovery.** A watchdog resets the mouse if its main loop ever
+stops (about 1 s). The sensor's product ID is checked twice a second and
+the LED driver is pinged; one that stops answering is restarted, first
+after 1 s and then backing off to 32 s. The diagnostics report `0x07`
+(`da2ctl.py diag`) counts errors, restarts and saves, the longest
+main-loop pass and the last reset cause.
+
 ## Writing a configuration tool
 
 1. Find the control interface: VID/PID `1209:0001` is the shared pid.codes
    test ID, so also check the product string (`DeathAdder V2 (open
    firmware)`) and that the report descriptor starts with usage page
    `0xFF00` (`06 00 FF`).
-2. Read `0x01` info. Protocol version 5 or later has `0x04`
+2. Read `0x01` info (and `0x06` for the exact build, protocol 6). Protocol version 5 or later has `0x04`
    capabilities: build the UI from its feature bits and ranges instead of
    hard-coding them, and leave out anything whose bit is clear.
 3. Read the settings you show. Write a whole report back with your
@@ -196,11 +221,13 @@ Indices are 0-based on the wire (`da2ctl.py` shows them 1-based).
 
 | ID | Bytes after ID | Access | Contents |
 |---|---|---|---|
-| `0x01` info | 7 | get | protocol version (5), profiles (3), max DPI stages (5), LEDs (3), firmware major, minor, patch |
+| `0x01` info | 7 | get | protocol version (6), profiles (3), max DPI stages (5), LEDs (3), firmware major, minor, patch |
 | `0x02` state | 3 | get/set | active profile, its DPI stage (set: `0xFF` = keep), macro state (get only: 0 empty, 1 recording, 2 playing, 3 paused) |
 | `0x03` command | 1 | set | 1 save now, 2 reload saved settings, 3 restore defaults |
 | `0x04` capabilities | 36 | get | features and ranges; see below. Added in protocol version 5. |
 | `0x05` event | 5 | get, input | see below; sent on the interrupt endpoint on changes, GET returns the current state with no flags. Added in protocol version 5. |
+| `0x06` build | 32 | get | the firmware's `git describe --tags --dirty` text, e.g. `v0.2.0-3-g1a2b3c4-dirty`, NUL padded. Added in protocol version 6. |
+| `0x07` diagnostics | 26 | get/set | health and error counters since power-up; see below. A set (any 26 bytes) zeroes the counters. Added in protocol version 6. |
 | `0x10`–`0x12` profile 0–2 | 24 | get/set | see below |
 | `0x18`–`0x1A` profile 0–2 extension | 25 | get/set | lighting, DPI shift, Y CPI; see below. Writing `0x10`–`0x12` keeps the extension and vice versa. Added in protocol version 5. |
 | `0x20` LEDs | 15 | get/set | see below |
@@ -209,7 +236,7 @@ Indices are 0-based on the wire (`da2ctl.py` shows them 1-based).
 | `0x30` wheel log | 50 | get | diagnostics: event count (0–8), events dropped since last read, then 8 × 6-byte events: u32 timestamp µs, flags (bits 0–1 raw encoder state A<<1\|B, bit 7 position is a learnt shifted detent), i8 wheel step sent. An event is logged for every pin change and every sample that sent a step. Reading removes the events. `da2ctl.py wheel-log` uses it. |
 | `0x31` wheel config | 4 | get/set | transitions per detent (2 or 4), detents per turn (0 = no learning), rest state (A<<1\|B, 0–3), invert (0/1). Saved like the profiles. Added in protocol version 2. |
 | `0x32` sensor | 3 | get/set | flags (bit 0 swap X/Y, bit 1 invert X, bit 2 invert Y, bit 3 separate Y CPI along the screen's vertical instead of the mouse's forward/back axis), i16 rotation in degrees (−180–180, positive = clockwise on screen). Default all 0. Added in protocol version 5. |
-| `0x33` input | 4 | get/set | report interval in ms (1, 2, 4 or 8 = 1000, 500, 250, 125 Hz; default 1), optical lockout ms (0–30, default 1), mechanical press ms (1–30, default 3), mechanical release ms (1–30, default 5). Added in protocol version 5. |
+| `0x33` input | 5 | get/set | report interval in ms (1, 2, 4 or 8 = 1000, 500, 250, 125 Hz; default 1), optical lockout ms (0–30, default 1), mechanical press ms (1–30, default 3), mechanical release ms (1–30, default 5), flags (bit 0: mechanical buttons eager, default 0). Added in protocol version 5 with 4 bytes; the flags byte was added in protocol version 6. |
 | `0x40` sensor init | 36 | get/set | the sensor power-up script (`sensor.md`); see below. Added in protocol version 3. |
 
 **Profile** (24 bytes):
@@ -245,7 +272,7 @@ next profile, `0x13` DPI shift (hold; protocol 5), `0x20` macro record
 | Offset | Size | Field |
 |---|---|---|
 | 0 | 1 | protocol version |
-| 1 | 4 | feature bits: 0 profiles + state, 1 profile extension, 2 host LEDs, 3 LED idle, 4 indicators, 5 wheel log, 6 wheel config, 7 sensor orientation, 8 input timing, 9 sensor init, 10 event reports, 11 separate X/Y CPI, 12 macros, 13 screen-relative Y (sensor flag bit 3) |
+| 1 | 4 | feature bits: 0 profiles + state, 1 profile extension, 2 host LEDs, 3 LED idle, 4 indicators, 5 wheel log, 6 wheel config, 7 sensor orientation, 8 input timing, 9 sensor init, 10 event reports, 11 separate X/Y CPI, 12 macros, 13 screen-relative Y (sensor flag bit 3), 14 build and diagnostics reports, 15 eager mechanical debounce (input flag bit 0) |
 | 5 | 1 | profiles |
 | 6 | 1 | max DPI stages |
 | 7 | 6 | CPI minimum, maximum, step (u16 each) |
@@ -257,6 +284,25 @@ next profile, `0x13` DPI shift (hold; protocol 5), `0x20` macro record
 | 19 | 1 | button inputs |
 | 20 | 1 | the input that is always the profile button |
 | 21 | 15 | supported button function codes, padded with `0xFF` |
+
+**Diagnostics** (26 bytes; counters saturate at 65535):
+
+| Offset | Size | Field |
+|---|---|---|
+| 0 | 1 | last reset cause: bit 0 power-on, 1 reset pin, 2 watchdog, 3 brown-out, 4 software (DFU, sensor script change, crash) |
+| 1 | 1 | status: bit 0 sensor running, 1 LED driver running, 2 the PC allows remote wakeup |
+| 2 | 1 | sensor product ID read at its last power-up |
+| 3 | 1 | 0 |
+| 4 | 4 | uptime, seconds |
+| 8 | 2 | sensor errors (failed checks and reads) |
+| 10 | 2 | sensor restarts |
+| 12 | 2 | LED driver errors |
+| 14 | 2 | LED driver restarts |
+| 16 | 2 | settings saves |
+| 18 | 2 | failed saves |
+| 20 | 2 | longest main-loop tick, µs (from its scheduled start) |
+| 22 | 2 | ticks that took over 1 ms |
+| 24 | 2 | remote wakeups signalled |
 
 **Event** (5 bytes): why (bit 0 state changed: active profile, DPI stage,
 macro or DPI shift; bit 1 a setting changed), active profile, its DPI

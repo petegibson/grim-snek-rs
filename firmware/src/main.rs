@@ -18,6 +18,8 @@ mod ctl_usb;
 mod dfu_runtime;
 #[cfg(target_os = "none")]
 mod flash_store;
+#[cfg(target_os = "none")]
+mod watchdog;
 
 #[cfg(not(target_os = "none"))]
 fn main() {

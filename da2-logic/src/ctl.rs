@@ -12,13 +12,15 @@
 //! | 0x03 cmd    | 1   | set     | 1 = save now, 2 = reload saved, 3 = restore defaults |
 //! | 0x04 capabilities | 36 | get | features and ranges ([`capabilities`]) |
 //! | 0x05 event  | 5   | get, input | why (state / settings changed), active profile, stage, macro state, DPI shift held |
+//! | 0x06 build  | 32  | get     | firmware build, `git describe` text, NUL padded |
+//! | 0x07 diagnostics | 26 | get/set | health and error counters ([`Diag`]); set clears the counters |
 //! | 0x10..=0x12 | 24  | get/set | profile 0..=2 (`settings::Profile::encode`) |
 //! | 0x18..=0x1A | 25  | get/set | profile 0..=2 extension (`settings::Profile::encode_ext`) |
 //! | 0x20 led    | 15  | get/set | mode, effect, period (u16), timeout s, brightness, 3 × RGB |
 //! | 0x21 led idle | 4 | get/set | idle timeout s (u16, 0 = never), wake distance mm, idle brightness (`crate::idle::IdleConfig`) |
 //! | 0x22 indicators | 4 | get/set | DPI indicator, its duration (u16 ms), profile blink (`crate::lighting::Indicators`) |
 //! | 0x32 sensor | 3   | get/set | orientation and screen-Y flags, rotation (i16 degrees) (`crate::orient::SensorConfig`) |
-//! | 0x33 input  | 4   | get/set | report interval ms, optical lockout, press and release debounce ms (`crate::input::InputConfig`) |
+//! | 0x33 input  | 5   | get/set | report interval ms, optical lockout, press and release debounce ms, flags (`crate::input::InputConfig`) |
 //! | 0x30 wheel  | 50  | get     | drains up to 8 wheel encoder events (`crate::wheel_log`) |
 //! | 0x31 wheel config | 4 | get/set | transitions per detent, detents per turn, rest state, invert (`crate::detent::WheelConfig`) |
 //! | 0x40 sensor init | 36 | get/set | upload / erase the sensor power-up script (`crate::sensor_page`); get = status |
@@ -40,8 +42,10 @@ use crate::wheel_log::{self, WheelLog};
 
 /// 2: added the wheel configuration report. 3: added the sensor init report.
 /// 4: added the LED idle report. 5: capabilities, events, profile
-/// extensions, indicators, sensor orientation, input timing.
-pub const PROTOCOL_VERSION: u8 = 5;
+/// extensions, indicators, sensor orientation, input timing. 6: input
+/// report flags byte (eager mechanical debounce), build and diagnostics
+/// reports.
+pub const PROTOCOL_VERSION: u8 = 6;
 /// Largest report including its ID byte.
 pub const MAX_REPORT: usize = 1 + wheel_log::REPORT_LEN;
 
@@ -51,6 +55,8 @@ pub mod id {
     pub const COMMAND: u8 = 0x03;
     pub const CAPABILITIES: u8 = 0x04;
     pub const EVENT: u8 = 0x05;
+    pub const BUILD: u8 = 0x06;
+    pub const DIAG: u8 = 0x07;
     pub const PROFILE: u8 = 0x10;
     pub const PROFILE_EXT: u8 = 0x18;
     pub const LED: u8 = 0x20;
@@ -72,6 +78,8 @@ const COMMAND_LEN: usize = 1;
 const LED_LEN: usize = 15;
 pub const CAPABILITIES_LEN: usize = 36;
 pub const EVENT_LEN: usize = 5;
+pub const BUILD_LEN: usize = 32;
+pub const DIAG_LEN: usize = 26;
 
 /// Feature bits of the capabilities report.
 pub mod feature {
@@ -90,7 +98,11 @@ pub mod feature {
     pub const MACROS: u32 = 1 << 12;
     /// Sensor report flag bit 3: Y CPI along the screen (protocol 5).
     pub const SCREEN_Y: u32 = 1 << 13;
-    pub const ALL: u32 = (1 << 14) - 1;
+    /// Build (0x06) and diagnostics (0x07) reports (protocol 6).
+    pub const DIAGNOSTICS: u32 = 1 << 14;
+    /// Input report flag bit 0: eager mechanical debounce (protocol 6).
+    pub const EAGER_DEBOUNCE: u32 = 1 << 15;
+    pub const ALL: u32 = (1 << 16) - 1;
 }
 
 /// Flags in byte 0 of the event report: why it was sent.
@@ -155,6 +167,8 @@ pub const REPORT_DESCRIPTOR: &[u8] = &[
     0x85, id::PROFILE + 2, 0x95, PROFILE_LEN as u8, 0x09, 0x12, 0xB1, 0x02,
     0x85, id::CAPABILITIES, 0x95, CAPABILITIES_LEN as u8, 0x09, 0x04, 0xB1, 0x02,
     0x85, id::EVENT, 0x95, EVENT_LEN as u8, 0x09, 0x05, 0x81, 0x02, // input
+    0x85, id::BUILD, 0x95, BUILD_LEN as u8, 0x09, 0x06, 0xB1, 0x02,
+    0x85, id::DIAG, 0x95, DIAG_LEN as u8, 0x09, 0x07, 0xB1, 0x02,
     0x85, id::PROFILE_EXT, 0x95, PROFILE_EXT_LEN as u8, 0x09, 0x18, 0xB1, 0x02,
     0x85, id::PROFILE_EXT + 1, 0x95, PROFILE_EXT_LEN as u8, 0x09, 0x19, 0xB1, 0x02,
     0x85, id::PROFILE_EXT + 2, 0x95, PROFILE_EXT_LEN as u8, 0x09, 0x1A, 0xB1, 0x02,
@@ -210,6 +224,111 @@ pub struct SensorInitStatus {
     pub running: bool,
 }
 
+/// Reset causes in [`Diag::reset_cause`] (the LPC51U68's SYSRSTSTAT bits).
+pub mod reset {
+    pub const POWER_ON: u8 = 1 << 0;
+    pub const PIN: u8 = 1 << 1;
+    pub const WATCHDOG: u8 = 1 << 2;
+    pub const BROWNOUT: u8 = 1 << 3;
+    /// Software reset (DFU, sensor script change, crash handler).
+    pub const SOFTWARE: u8 = 1 << 4;
+}
+
+/// Status bits in [`Diag::status`].
+pub mod status {
+    pub const SENSOR_UP: u8 = 1 << 0;
+    pub const LEDS_UP: u8 = 1 << 1;
+    /// The host allows remote wakeup (a click wakes it from sleep).
+    pub const REMOTE_WAKEUP: u8 = 1 << 2;
+}
+
+/// Health and error counters since power-up, kept by the main loop.
+/// Counters saturate.
+///
+/// Report 0x07 body:
+///
+/// | Offset | Size | Field |
+/// |---|---|---|
+/// | 0 | 1 | reset cause ([`reset`]) |
+/// | 1 | 1 | status ([`status`]) |
+/// | 2 | 1 | sensor product ID read at its last start |
+/// | 3 | 1 | 0 |
+/// | 4 | 4 | uptime, seconds |
+/// | 8 | 2 | sensor errors (failed checks and reads) |
+/// | 10 | 2 | sensor restarts |
+/// | 12 | 2 | LED driver errors |
+/// | 14 | 2 | LED driver restarts |
+/// | 16 | 2 | settings saves |
+/// | 18 | 2 | failed saves |
+/// | 20 | 2 | longest main-loop tick, µs |
+/// | 22 | 2 | ticks over 1 ms |
+/// | 24 | 2 | remote wakeups signalled |
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Diag {
+    pub reset_cause: u8,
+    pub status: u8,
+    pub sensor_id: u8,
+    pub uptime_s: u32,
+    pub sensor_errors: u16,
+    pub sensor_restarts: u16,
+    pub led_errors: u16,
+    pub led_restarts: u16,
+    pub saves: u16,
+    pub save_failures: u16,
+    pub max_tick_us: u16,
+    pub long_ticks: u16,
+    pub wakeups: u16,
+}
+
+impl Diag {
+    pub fn encode(&self) -> [u8; DIAG_LEN] {
+        let mut b = [0u8; DIAG_LEN];
+        b[0] = self.reset_cause;
+        b[1] = self.status;
+        b[2] = self.sensor_id;
+        b[4..8].copy_from_slice(&self.uptime_s.to_le_bytes());
+        let counters = [
+            self.sensor_errors,
+            self.sensor_restarts,
+            self.led_errors,
+            self.led_restarts,
+            self.saves,
+            self.save_failures,
+            self.max_tick_us,
+            self.long_ticks,
+            self.wakeups,
+        ];
+        for (i, c) in counters.iter().enumerate() {
+            b[8 + 2 * i..10 + 2 * i].copy_from_slice(&c.to_le_bytes());
+        }
+        b
+    }
+
+    /// Zeroes the counters, keeping the reset cause, status and uptime.
+    pub fn clear(&mut self) {
+        *self = Self {
+            reset_cause: self.reset_cause,
+            status: self.status,
+            sensor_id: self.sensor_id,
+            uptime_s: self.uptime_s,
+            ..Self::default()
+        };
+    }
+
+    pub fn set_status(&mut self, bit: u8, on: bool) {
+        if on {
+            self.status |= bit;
+        } else {
+            self.status &= !bit;
+        }
+    }
+}
+
+/// Saturating counter increment.
+pub fn bump(c: &mut u16) {
+    *c = c.saturating_add(1);
+}
+
 pub struct Ctl {
     /// The live settings. The main loop changes them too (buttons).
     pub settings: Settings,
@@ -221,6 +340,9 @@ pub struct Ctl {
     /// Wheel encoder diagnostics, filled by the main loop.
     pub wheel_log: WheelLog,
     pub sensor_init: SensorInitStatus,
+    pub diag: Diag,
+    /// Firmware build (`git describe`), for report 0x06.
+    pub build: &'static str,
     sensor_buf: [u8; SENSOR_MAX_BYTES],
     pending: Pending,
     version: [u8; 3],
@@ -244,6 +366,8 @@ impl Ctl {
             dpi_shift: false,
             wheel_log: WheelLog::new(),
             sensor_init: SensorInitStatus::default(),
+            diag: Diag::default(),
+            build: "",
             sensor_buf: [0; SENSOR_MAX_BYTES],
             pending: Pending::default(),
             version,
@@ -312,6 +436,17 @@ impl Ctl {
             id::EVENT => {
                 body[..EVENT_LEN].copy_from_slice(&self.event_report(0)[1..]);
                 EVENT_LEN
+            }
+            id::BUILD => {
+                let b = self.build.as_bytes();
+                let n = b.len().min(BUILD_LEN);
+                body[..BUILD_LEN].fill(0);
+                body[..n].copy_from_slice(&b[..n]);
+                BUILD_LEN
+            }
+            id::DIAG => {
+                body[..DIAG_LEN].copy_from_slice(&self.diag.encode());
+                DIAG_LEN
             }
             r if (id::PROFILE..id::PROFILE + NUM_PROFILES as u8).contains(&r) => {
                 let p = &self.settings.profiles[(r - id::PROFILE) as usize];
@@ -480,6 +615,10 @@ impl Ctl {
                 true
             }
             id::SENSOR_INIT if body.len() == SENSOR_INIT_LEN => self.set_sensor_init(body),
+            id::DIAG if body.len() == DIAG_LEN => {
+                self.diag.clear();
+                true
+            }
             id::LED if body.len() == LED_LEN => match decode_led(body) {
                 Some(led) => {
                     self.pending.led = Some(led);
@@ -586,13 +725,13 @@ mod tests {
             }
             i += 1;
         }
-        assert_eq!(seen, 19);
+        assert_eq!(seen, 21);
     }
 
     #[test]
     fn info_and_state() {
         let mut c = ctl();
-        assert_eq!(get(&mut c, id::INFO), [1, 5, 3, 5, 3, 0, 1, 0]);
+        assert_eq!(get(&mut c, id::INFO), [1, PROTOCOL_VERSION, 3, 5, 3, 0, 1, 0]);
         assert_eq!(get(&mut c, id::STATE), [2, 0, 1, 0]);
         assert!(c.get_report(0x77, &mut [0; MAX_REPORT]).is_none());
     }
@@ -802,10 +941,41 @@ mod tests {
         assert!(c.settings.sensor.swap_xy && c.settings.sensor.invert_y);
         assert!(!c.take_pending().wake);
         assert!(!c.set_report(id::SENSOR, &[id::SENSOR, 0, 0xFF, 0x7F]));
-        assert_eq!(get(&mut c, id::INPUT), [id::INPUT, 1, 1, 3, 5]);
-        assert!(c.set_report(id::INPUT, &[id::INPUT, 2, 0, 8, 10]));
+        assert_eq!(get(&mut c, id::INPUT), [id::INPUT, 1, 1, 3, 5, 0]);
+        assert!(c.set_report(id::INPUT, &[id::INPUT, 2, 0, 8, 10, 1]));
         assert_eq!(c.settings.input.poll_ms, 2);
-        assert!(!c.set_report(id::INPUT, &[id::INPUT, 5, 0, 8, 10]));
+        assert!(c.settings.input.mech_eager);
+        assert!(!c.set_report(id::INPUT, &[id::INPUT, 5, 0, 8, 10, 0]));
+        assert!(!c.set_report(id::INPUT, &[id::INPUT, 2, 0, 8, 10]));
+    }
+
+    #[test]
+    fn build_and_diagnostics() {
+        let mut c = ctl();
+        c.build = "v0.2.0-3-gabcdef1-dirty";
+        let r = get(&mut c, id::BUILD);
+        assert_eq!(r.len(), 1 + BUILD_LEN);
+        assert_eq!(&r[1..24], b"v0.2.0-3-gabcdef1-dirty");
+        assert!(r[24..].iter().all(|&b| b == 0));
+        c.diag.reset_cause = reset::WATCHDOG;
+        c.diag.set_status(status::SENSOR_UP, true);
+        c.diag.uptime_s = 70_000;
+        bump(&mut c.diag.sensor_restarts);
+        c.diag.wakeups = 3;
+        let r = get(&mut c, id::DIAG);
+        assert_eq!(r[1..4], [reset::WATCHDOG, status::SENSOR_UP, 0]);
+        assert_eq!(u32::from_le_bytes(r[5..9].try_into().unwrap()), 70_000);
+        assert_eq!(r[11..13], [1, 0]);
+        assert_eq!(r[25..27], [3, 0]);
+        // Set clears the counters only.
+        assert!(c.set_report(id::DIAG, &r));
+        let r = get(&mut c, id::DIAG);
+        assert_eq!(r[1..4], [reset::WATCHDOG, status::SENSOR_UP, 0]);
+        assert_eq!(u32::from_le_bytes(r[5..9].try_into().unwrap()), 70_000);
+        assert!(r[9..].iter().all(|&b| b == 0));
+        let mut d = Diag { saves: u16::MAX, ..Diag::default() };
+        bump(&mut d.saves);
+        assert_eq!(d.saves, u16::MAX);
     }
 
     #[test]

@@ -9,6 +9,11 @@
 //! * [`Mode::Stable`] — for mechanical switches. A change is reported only once
 //!   the raw level has been stable in its new state for `press_ms`
 //!   (for press) or `release_ms` (for release) consecutive samples.
+//! * [`Mode::Eager`] — mechanical switches without the delay: a change is
+//!   reported on the first sample, then further changes are ignored for
+//!   `press_ms` after a press or `release_ms` after a release, while the
+//!   contacts bounce. Faster than [`Mode::Stable`], but a single noise spike
+//!   counts as a click.
 //!
 //! All inputs are given here as "pressed" booleans; the active-low inversion is
 //! done by the caller.
@@ -20,6 +25,9 @@ pub enum Mode {
     Immediate { lockout_ms: u8 },
     /// Report after the new level has been stable for the given time.
     Stable { press_ms: u8, release_ms: u8 },
+    /// Report immediately, then ignore changes for `press_ms` after a press
+    /// or `release_ms` after a release.
+    Eager { press_ms: u8, release_ms: u8 },
 }
 
 /// Debounce state for one input.
@@ -50,14 +58,19 @@ impl Debouncer {
     /// debounced state changed on this sample.
     pub fn update(&mut self, raw: bool) -> Option<bool> {
         match self.mode {
-            Mode::Immediate { lockout_ms } => {
+            Mode::Immediate { .. } | Mode::Eager { .. } => {
                 if self.count > 0 {
                     self.count -= 1;
                     return None;
                 }
                 if raw != self.state {
                     self.state = raw;
-                    self.count = lockout_ms;
+                    self.count = match self.mode {
+                        Mode::Immediate { lockout_ms } => lockout_ms,
+                        Mode::Eager { press_ms, .. } if raw => press_ms,
+                        Mode::Eager { release_ms, .. } => release_ms,
+                        Mode::Stable { .. } => 0,
+                    };
                     Some(raw)
                 } else {
                     None
@@ -142,6 +155,19 @@ mod tests {
 
     fn run(d: &mut Debouncer, samples: &[u8]) -> Vec<Option<bool>> {
         samples.iter().map(|&s| d.update(s != 0)).collect()
+    }
+
+    #[test]
+    fn eager_reports_first_sample_and_rides_out_bounce() {
+        let mut d = Debouncer::new(Mode::Eager { press_ms: 2, release_ms: 3 });
+        // Press with bounce: reported at once, bounce ignored for 2 samples.
+        assert_eq!(run(&mut d, &[1, 0, 1, 1]), [Some(true), None, None, None]);
+        // Release with bounce: ignored for 3 samples.
+        assert_eq!(
+            run(&mut d, &[0, 1, 0, 1, 0, 0]),
+            [Some(false), None, None, None, None, None]
+        );
+        assert!(!d.is_pressed());
     }
 
     #[test]

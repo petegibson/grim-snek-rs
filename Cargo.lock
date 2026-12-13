@@ -103,7 +103,7 @@ checksum = "790eea4361631c5e7d22598ecd5723ff611904e3344ce8720784c93e3d83d40b"
 
 [[package]]
 name = "da2-firmware"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "cortex-m",
  "cortex-m-rt",
@@ -120,7 +120,7 @@ dependencies = [
 
 [[package]]
 name = "da2-logic"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "embedded-hal 1.0.0",
 ]
@@ -184,14 +184,14 @@ checksum = "361a90feb7004eca4019fb28352a9465666b24f840f5c3cddf0ff13920590b89"
 
 [[package]]
 name = "grim-boot"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "cortex-m",
 ]
 
 [[package]]
 name = "grim-snek-bootloader"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "cortex-m",
  "cortex-m-rt",
@@ -229,7 +229,7 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
 name = "lpc51u68-hal"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "cortex-m",
  "critical-section",
@@ -470,7 +470,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "da2-logic",
  "grim-boot",

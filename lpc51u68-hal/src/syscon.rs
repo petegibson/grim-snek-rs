@@ -15,6 +15,7 @@ pub enum Periph {
     Flexcomm4,
     Usb0,
     Ctimer0,
+    Wwdt,
 }
 
 impl Periph {
@@ -30,6 +31,7 @@ impl Periph {
             Periph::Flexcomm4 => (1, 15),
             Periph::Usb0 => (1, 25),
             Periph::Ctimer0 => (1, 26),
+            Periph::Wwdt => (0, 22),
         }
     }
 }

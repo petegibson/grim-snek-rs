@@ -140,6 +140,12 @@ impl<I2C: I2c, P: OutputPin, D: DelayNs> Is31fl3206<I2C, P, D> {
 
     /// Sets zone `i` to `colours[i]` (scaled by the brightness) and latches.
     /// Zones without a colour are turned off.
+    /// Re-latches the current PWM values: a cheap check that the driver
+    /// still acknowledges on the bus.
+    pub fn ping(&mut self) -> Result<(), Error<I2C::Error>> {
+        self.write(&[reg::UPDATE, 0x00])
+    }
+
     pub fn set_zone_colours(&mut self, colours: &[Rgb]) -> Result<(), Error<I2C::Error>> {
         self.per_channel([0; 3])?; // validates the map
         let mut pwm = [0u8; 1 + NUM_CHANNELS];

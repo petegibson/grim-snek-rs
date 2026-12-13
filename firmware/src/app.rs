@@ -1,51 +1,49 @@
-//! Firmware entry point and main loop.
+//! Firmware entry point and main loop: the hardware side. What to do with
+//! the inputs is decided by `da2_logic::mouse` (tested on the host).
 //!
 //! Superloop, no interrupts:
 //! * `UsbDevice::poll` on every pass (mouse HID, DFU runtime, control HID);
 //! * wheel sampled every `WHEEL_SAMPLE_US`;
-//! * every 1 ms: host requests, buttons (debounced), profile/DPI/macro
-//!   actions, sensor Motion_Burst (oriented, `da2_logic::orient`), an event
-//!   report on the control interface if state or settings changed, and one
-//!   HID report if anything changed and the report interval has passed;
-//! * every `LED_FRAME_MS`: LED colours, faded after the idle timeout
-//!   (`da2_logic::idle`); settings saved `SAVE_DELAY_MS`
-//!   after the last change.
+//! * P0_1 lowered `BUTTON_SETTLE_US` before each tick, so the optical
+//!   switches can be read the moment it starts;
+//! * every 1 ms tick: buttons, host requests, sensor CPI and Motion_Burst,
+//!   LED colours, the control interface's event report and the mouse
+//!   report, a settings save when the mouse is still, sensor and LED driver
+//!   health checks (restarting them after a failure), remote wakeup, and a
+//!   watchdog feed.
 
 use core::panic::PanicInfo;
 
 use cortex_m_rt::{entry, exception, ExceptionFrame};
 use defmt_rtt as _;
+use embedded_hal::delay::DelayNs;
+use embedded_hal::digital::OutputPin;
+use embedded_hal::spi::SpiDevice;
 use lpc51u68_hal::{clocks, pac, spi, timer, usb};
 use usb_device::device::{StringDescriptors, UsbDeviceBuilder, UsbDeviceState, UsbVidPid};
-use usb_device::UsbError;
 use usbd_hid::hid_class::{
     HIDClass, HidClassSettings, HidCountryCode, HidProtocol, HidProtocolMode, HidSubClass,
     ProtocolModeConfig,
 };
 
-use da2_logic::buttons::{self, Function};
-use da2_logic::ctl::{self, event, Command, Ctl, SensorInitOp, SensorInitStatus};
-use da2_logic::debounce::DebounceBank;
+use da2_logic::ctl::{self, bump, status, Command, Ctl, SensorInitOp, SensorInitStatus};
 use da2_logic::detent::DetentDecoder;
-use da2_logic::dpi::Rgb;
-use da2_logic::idle::Idle;
-use da2_logic::hid::{MouseReport, MOUSE_REPORT_DESCRIPTOR};
+use da2_logic::health::{Action, Health};
+use da2_logic::hid::MOUSE_REPORT_DESCRIPTOR;
 use da2_logic::is31fl3206::{self, Is31fl3206};
-use da2_logic::lighting::{Frame, Lighting, NUM_ZONES};
-use da2_logic::macro_rec::Macro;
-use da2_logic::motion::MotionAccumulator;
-use da2_logic::orient::{self, Orientation, Scale};
-use da2_logic::paw3399::Paw3399;
-use da2_logic::settings::Settings;
+use da2_logic::mouse::{Mouse, Usb};
+use da2_logic::paw3399::{self, Paw3399};
 
 use crate::ctl_usb::CtlHid;
 use crate::dfu_runtime::DfuRuntime;
 use crate::flash_store::{self, FlashStore};
-use crate::{board, config};
+use crate::{board, config, watchdog};
 
 /// Delay between storing a new sensor script and restarting with it, so the
 /// host's SET_REPORT completes first (ms).
 const SENSOR_RESTART_MS: u32 = 100;
+/// Firmware build, from `git describe` (`build.rs`).
+const BUILD: &str = env!("GRIM_SNEK_BUILD");
 
 fn version() -> [u8; 3] {
     let v = |s: &str| s.parse().unwrap_or(0);
@@ -54,6 +52,33 @@ fn version() -> [u8; 3] {
         v(env!("CARGO_PKG_VERSION_MINOR")),
         v(env!("CARGO_PKG_VERSION_PATCH")),
     ]
+}
+
+/// Powers the sensor up with `script`. Returns the product ID it reads
+/// back, and whether that looks like a sensor answering (not a floating
+/// bus, which reads 0x00 or 0xFF).
+fn start_sensor<S: SpiDevice, D: DelayNs, P: OutputPin>(
+    sensor: &mut Paw3399<S, D>,
+    nreset: &mut P,
+    script: &[u8],
+) -> (u8, bool) {
+    watchdog::feed();
+    match sensor.power_up(nreset, script) {
+        Ok(r) => {
+            defmt::info!(
+                "sensor init: {} pairs, ready={} after {} polls, product id {=u8:#04x}",
+                r.pairs,
+                r.ready,
+                r.polls,
+                r.product_id
+            );
+            (r.product_id, !matches!(r.product_id, 0x00 | 0xFF))
+        }
+        Err(e) => {
+            defmt::error!("sensor init failed: {}", defmt::Debug2Format(&e));
+            (0, false)
+        }
+    }
 }
 
 #[entry]
@@ -65,25 +90,27 @@ fn main() -> ! {
     let mut outs = board::init();
     clocks::init_fro_96mhz();
     let delay = timer::start(dp.ctimer0, clocks::MAIN_CLOCK_HZ);
-    defmt::info!("da2-firmware {} start", env!("CARGO_PKG_VERSION"));
+    let reset_cause = watchdog::take_reset_cause(&dp.syscon);
+    watchdog::start(&dp.syscon);
+    defmt::info!("da2-firmware {=str} start, reset cause {=u8:#04x}", BUILD, reset_cause);
 
     // --- Settings
     let (mut store, saved) = FlashStore::open();
     let settings = saved.unwrap_or_default();
-    let mut last_saved = saved;
     defmt::info!("settings: {}, profile {}", saved.is_some(), settings.active);
 
     // --- LEDs (colours are scaled by `lighting`, so the driver runs at 255)
     let i2c = lpc51u68_hal::i2c::I2cMaster::flexcomm4_400khz(dp.flexcomm4, dp.i2c4);
     let mut leds = Is31fl3206::new(i2c, outs.led_sdb, delay, is31fl3206::DEFAULT_ZONES);
     leds.set_brightness(255);
-    let mut leds_ok = match leds.init() {
+    let leds_up = match leds.init() {
         Ok(()) => true,
         Err(e) => {
             defmt::warn!("LED driver init failed: {}", defmt::Debug2Format(&e));
             false
         }
     };
+    let mut led_health = Health::new(leds_up, 0);
 
     // --- Sensor
     let spi_bus = spi::Spi::flexcomm3(
@@ -96,30 +123,16 @@ fn main() -> ! {
     let mut sensor = Paw3399::new(spi_dev, delay);
     // The user's own power-up script, from its flash page (`just sensor-init`).
     let sensor_script = flash_store::sensor_script();
-    let sensor_ok = match sensor_script {
+    let (mut sensor_id, sensor_up) = match sensor_script {
         None => {
             defmt::warn!("no sensor init script stored: running without sensor (docs/sensor.md)");
-            false
+            (0, false)
         }
-        Some(script) => match sensor.power_up(&mut outs.sensor_nreset, script) {
-            Ok(r) => {
-                defmt::info!(
-                    "sensor init: {} pairs, ready={} after {} polls, product id {=u8:#04x}",
-                    r.pairs,
-                    r.ready,
-                    r.polls,
-                    r.product_id
-                );
-                true
-            }
-            Err(e) => {
-                defmt::error!("sensor init failed: {}", defmt::Debug2Format(&e));
-                false
-            }
-        },
+        Some(script) => start_sensor(&mut sensor, &mut outs.sensor_nreset, script),
     };
-    // CPI last written to the sensor (its own X, Y axes); set every tick
-    // from the profile, stage, DPI shift and orientation.
+    let mut sensor_health = Health::new(sensor_up, 0);
+    let mut sensor_asleep = false;
+    // CPI last written to the sensor (its own X, Y axes).
     let mut applied_cpi: Option<(u16, u16)> = None;
 
     // --- USB
@@ -140,9 +153,12 @@ fn main() -> ! {
     );
     let mut dfu_runtime = DfuRuntime::new(&usb_bus);
     let mut ctl = CtlHid::new(&usb_bus, Ctl::new(settings, version()));
+    ctl.ctl.build = BUILD;
+    ctl.ctl.diag.reset_cause = reset_cause;
+    ctl.ctl.diag.sensor_id = sensor_id;
     ctl.ctl.sensor_init = SensorInitStatus {
         stored: sensor_script.map(ctl::sensor_init_stored),
-        running: sensor_ok,
+        running: sensor_up,
     };
     let mut restart_at: Option<u32> = None;
     let mut usb_dev = UsbDeviceBuilder::new(&usb_bus, UsbVidPid(config::USB_VID, config::USB_PID))
@@ -155,19 +171,12 @@ fn main() -> ! {
         .unwrap()
         .max_power(config::USB_MAX_POWER_MA)
         .unwrap()
+        .supports_remote_wakeup(true)
         .device_class(0)
         .build();
 
-    // --- Input and output state
-    let mut input_cfg = ctl.ctl.settings.input;
-    let mut debounce = DebounceBank::new(input_cfg.debounce_modes());
-    let mut orient = Orientation::new(ctl.ctl.settings.sensor);
-    let mut scale = Scale::new((1, 1, 1));
-    let mut last_report: u32 = 0;
-    // What the last event report covered, and the reasons still to send.
-    let mut event_state = ctl.ctl.event_report(0);
-    let mut event_settings = ctl.ctl.settings;
-    let mut event_flags: u8 = 0;
+    // --- Input state
+    let mut mouse = Mouse::new(&ctl.ctl, saved, 0);
     let (a, b) = board::sample_wheel();
     let mut wheel_ab = (u8::from(a) << 1) | u8::from(b);
     let new_wheel = |a: bool, b: bool, cfg| {
@@ -181,16 +190,11 @@ fn main() -> ! {
     };
     let mut wheel_cfg = ctl.ctl.settings.wheel;
     let mut wheel = new_wheel(a, b, wheel_cfg);
-    let mut motion = MotionAccumulator::new();
-    let mut lighting = Lighting::new();
-    let mut idle = Idle::new(0);
-    let mut macro_rec = Macro::new();
-    let mut record_held = false;
-    let mut sent_buttons: u8 = 0;
-    let mut shown = [Rgb::new(0, 0, 0); NUM_ZONES];
     // Millisecond clock: advanced once per tick (`now_us` wraps after 71 min).
     let mut ms: u32 = 0;
-    let mut dirty_since: Option<u32> = None;
+    let mut ms_in_s: u32 = 0;
+    // When P0_1 went low for the next button sample.
+    let mut p0_1_low_at: Option<u32> = None;
 
     let mut next_tick = timer::now_us().wrapping_add(1000);
     let mut next_wheel = timer::now_us();
@@ -212,10 +216,14 @@ fn main() -> ! {
                     .wheel_log
                     .push(now, ab, wheel.at_learnt_position(), step);
             }
-            if step != 0 {
-                motion.add_wheel(step);
-                idle.activity(ms);
-            }
+            mouse.wheel(ms, step);
+        }
+
+        // P0_1 low ahead of the tick, while the loop has nothing to do.
+        let settle_from = next_tick.wrapping_sub(config::BUTTON_SETTLE_US);
+        if p0_1_low_at.is_none() && now.wrapping_sub(settle_from) as i32 >= 0 {
+            outs.p0_1.write(false);
+            p0_1_low_at = Some(now);
         }
 
         if (now.wrapping_sub(next_tick) as i32) < 0 {
@@ -227,40 +235,41 @@ fn main() -> ! {
             next_tick = now.wrapping_add(1000);
         }
         ms = ms.wrapping_add(1);
+        ms_in_s += 1;
+        if ms_in_s == 1000 {
+            ms_in_s = 0;
+            ctl.ctl.diag.uptime_s = ctl.ctl.diag.uptime_s.saturating_add(1);
+        }
+        watchdog::feed();
+
+        // --- Buttons (P0_1 has normally been low long enough already)
+        let low_at = p0_1_low_at.take().unwrap_or_else(|| {
+            outs.p0_1.write(false);
+            timer::now_us()
+        });
+        while timer::now_us().wrapping_sub(low_at) < config::BUTTON_SETTLE_US {}
+        let raw = board::sample_buttons();
+        outs.p0_1.write(true);
 
         let state = usb_dev.state();
-        let suspended = state == UsbDeviceState::Suspend;
-        let configured = state == UsbDeviceState::Configured;
+        let usb = Usb {
+            configured: state == UsbDeviceState::Configured,
+            suspended: state == UsbDeviceState::Suspend,
+            remote_wakeup: usb_dev.remote_wakeup_enabled(),
+        };
 
         // --- Host requests
         let pending = ctl.ctl.take_pending();
-        let mut profile_changed = pending.profile_changed;
-        let mut settings_changed = pending.settings_changed;
-        let mut save_now = false;
-        if let Some(led) = pending.led {
-            lighting.set_host(ms, led);
+        if pending.command == Some(Command::Reload) {
+            ctl.ctl.settings = store.load().unwrap_or_default();
         }
-        if pending.wake {
-            idle.activity(ms);
-        }
-        match pending.command {
-            Some(Command::Save) => save_now = true,
-            Some(Command::Reload) => {
-                ctl.ctl.settings = store.load().unwrap_or_default();
-                profile_changed = true;
-            }
-            Some(Command::Defaults) => {
-                ctl.ctl.settings = Settings::default();
-                profile_changed = true;
-                settings_changed = true;
-            }
-            None => {}
-        }
+        mouse.host(&mut ctl.ctl, ms, &pending);
         if let Some(op) = pending.sensor_init {
             let script = match op {
                 SensorInitOp::Write(pairs) => Some(ctl.ctl.sensor_upload(pairs)),
                 SensorInitOp::Erase => None,
             };
+            watchdog::feed();
             match flash_store::store_sensor_script(script) {
                 Ok(()) => {
                     defmt::info!("sensor init script stored; restarting");
@@ -272,9 +281,9 @@ fn main() -> ! {
         }
         if restart_at.is_some_and(|t| ms.wrapping_sub(t) >= SENSOR_RESTART_MS) {
             // Power the sensor up with the new script; keep unsaved settings.
-            let current = ctl.ctl.settings;
-            if last_saved != Some(current) {
-                let _ = store.save(&current);
+            if let Some(s) = mouse.unsaved(&ctl.ctl) {
+                watchdog::feed();
+                let _ = store.save(&s);
             }
             cortex_m::peripheral::SCB::sys_reset();
         }
@@ -286,203 +295,147 @@ fn main() -> ! {
             wheel = new_wheel(a, b, wheel_cfg);
             defmt::info!("wheel config {}", wheel_cfg.encode());
         }
-        if ctl.ctl.settings.input != input_cfg {
-            input_cfg = ctl.ctl.settings.input;
-            debounce.set_modes(input_cfg.debounce_modes());
-        }
-        if ctl.ctl.settings.sensor != orient.config() {
-            orient = Orientation::new(ctl.ctl.settings.sensor);
+
+        // --- Buttons, profile / DPI / macro, CPI plan
+        mouse.tick(&mut ctl.ctl, ms, raw, usb);
+        if mouse.take_wake(ms) {
+            defmt::info!("remote wakeup");
+            usb_dev.bus().remote_wakeup();
+            bump(&mut ctl.ctl.diag.wakeups);
         }
 
-        // --- Buttons
-        // P0_1 must be low to sample the optical switches on this board.
-        outs.p0_1.write(false);
-        delay.wait_us(100);
-        let raw = board::sample_buttons();
-        outs.p0_1.write(true);
-        let (pressed, changed) = debounce.update(raw);
-        let map = ctl.ctl.settings.profile().buttons;
-        let live = buttons::hid_buttons(&map, pressed);
-        if changed != 0 {
-            idle.activity(ms);
-            let act = buttons::actions(&map, pressed, changed);
-            if act.profile {
-                ctl.ctl.settings.next_profile();
-                profile_changed = true;
-                settings_changed = true;
-            } else {
-                let p = ctl.ctl.settings.profile_mut();
-                if (act.dpi_up && p.stage_up()) | (act.dpi_down && p.stage_down()) {
-                    defmt::info!("DPI stage {} = {} CPI", p.stage, p.current_cpi());
-                    let (stage, count) = (p.stage, p.stage_count);
-                    if ctl.ctl.settings.indicators.dpi {
-                        lighting.flash_dpi(ms, stage, count);
+        // --- Sensor: power in suspend, health, CPI, motion
+        if let Some(script) = sensor_script {
+            let sleep = mouse.sensor_sleep(ms);
+            if sleep != sensor_asleep {
+                sensor_asleep = sleep;
+                if sleep {
+                    defmt::info!("sensor shut down for suspend");
+                    let _ = sensor.shutdown();
+                } else {
+                    let (id, good) = start_sensor(&mut sensor, &mut outs.sensor_nreset, script);
+                    sensor_id = id;
+                    sensor_health.restarted(ms, good);
+                    applied_cpi = None;
+                }
+            } else if !sleep {
+                match sensor_health.due(ms) {
+                    Some(Action::Check) => {
+                        let good = sensor.read_reg(paw3399::reg::PRODUCT_ID).ok() == Some(sensor_id);
+                        if !good {
+                            bump(&mut ctl.ctl.diag.sensor_errors);
+                        }
+                        if sensor_health.checked(ms, good) {
+                            defmt::warn!("sensor stopped answering");
+                        }
                     }
-                    settings_changed = true;
-                }
-                if act.macro_toggle {
-                    macro_rec.toggle(ms);
+                    Some(Action::Restart) => {
+                        bump(&mut ctl.ctl.diag.sensor_restarts);
+                        let (id, good) = start_sensor(&mut sensor, &mut outs.sensor_nreset, script);
+                        sensor_id = id;
+                        if !good {
+                            bump(&mut ctl.ctl.diag.sensor_errors);
+                        }
+                        sensor_health.restarted(ms, good);
+                        applied_cpi = None;
+                    }
+                    None => {}
                 }
             }
         }
-
-        if profile_changed {
-            defmt::info!("profile {}", ctl.ctl.settings.active);
-            macro_rec.pause();
-            if ctl.ctl.settings.indicators.profile_blink {
-                lighting.flash_profile(ms);
-            }
-        }
-        if settings_changed || profile_changed {
-            dirty_since = Some(ms);
-        }
-
-        // --- CPI (stage, DPI shift, X/Y)
-        let p = ctl.ctl.settings.profile();
-        let dpi_shift = buttons::held(&p.buttons, pressed, Function::DpiShift);
-        ctl.ctl.dpi_shift = dpi_shift;
-        let (cx, cy) = if dpi_shift {
-            (p.shift_cpi, p.shift_cpi)
-        } else {
-            p.current_cpi_xy()
-        };
-        // Sensor registers, and any scaling after rotation (screen Y).
-        let plan = orient::cpi_plan(&ctl.ctl.settings.sensor, cx, cy);
-        let want = plan.sensor;
-        if scale.params() != plan.scale {
-            scale = Scale::new(plan.scale);
-        }
-        if sensor_ok && config::SENSOR_APPLY_CPI && applied_cpi != Some(want) {
+        let sensor_up = sensor_health.is_up() && !sensor_asleep;
+        let want = mouse.sensor_cpi();
+        if sensor_up && config::SENSOR_APPLY_CPI && applied_cpi != Some(want) {
             applied_cpi = sensor.set_cpi_xy(want.0, want.1).is_ok().then_some(want);
         }
-
-        // --- Macro
-        let map = ctl.ctl.settings.profile().buttons;
-        let recording = buttons::held(&map, pressed, Function::MacroRecord);
-        if recording != record_held {
-            if recording {
-                macro_rec.start_recording(ms, live);
-            } else {
-                macro_rec.finish_recording(ms);
-            }
-            record_held = recording;
-        }
-        macro_rec.record(ms, live);
-        if suspended || !configured {
-            macro_rec.pause();
-        }
-        let hid_buttons = live | macro_rec.output(ms);
-        ctl.ctl.macro_state = macro_rec.state();
-
-        // --- LEDs
-        if ms.is_multiple_of(config::LED_FRAME_MS) {
-            let idle_level = idle.level(ms, &ctl.ctl.settings.idle);
-            let p = ctl.ctl.settings.profile();
-            let frame = Frame {
-                colour: p.colour,
-                brightness: p.brightness,
-                lighting: p.lighting,
-                indicators: ctl.ctl.settings.indicators,
-                macro_state: macro_rec.state(),
-                suspended,
-                sensor_missing: !sensor_ok,
-                idle_level,
-            };
-            let colours = lighting.render(ms, &frame);
-            ctl.ctl.host_led = lighting.host();
-            if leds_ok && colours != shown {
-                leds_ok = leds.set_zone_colours(&colours).is_ok();
-                shown = colours;
-            }
-        }
-
-        // --- Save settings
-        let due = dirty_since.is_some_and(|t| ms.wrapping_sub(t) >= config::SAVE_DELAY_MS);
-        if save_now || due {
-            let current = ctl.ctl.settings;
-            if last_saved != Some(current) {
-                match store.save(&current) {
-                    Ok(()) => last_saved = Some(current),
-                    Err(_) => defmt::warn!("settings save failed"),
+        if sensor_up {
+            match sensor.read_burst() {
+                Ok(burst) => {
+                    let (sx, sy) = burst.deltas();
+                    mouse.motion(ms, sx, sy);
+                }
+                Err(_) => {
+                    bump(&mut ctl.ctl.diag.sensor_errors);
+                    sensor_health.checked(ms, false);
                 }
             }
-            dirty_since = None;
         }
 
-        // --- Sensor
-        if sensor_ok {
-            if let Ok(burst) = sensor.read_burst() {
-                let (sx, sy) = burst.deltas();
-                let (rx, ry) = orient.apply(sx, sy);
-                let (dx, dy) = scale.apply(rx, ry);
-                motion.add_motion(dx, dy);
-                let s = &ctl.ctl.settings;
-                idle.motion(ms, dx, dy, s.idle.wake_counts(want.0.max(want.1)));
+        // --- LEDs: health, then this frame
+        match led_health.due(ms) {
+            Some(Action::Check) => {
+                let good = leds.ping().is_ok();
+                if !good {
+                    bump(&mut ctl.ctl.diag.led_errors);
+                }
+                led_health.checked(ms, good);
+            }
+            Some(Action::Restart) => {
+                bump(&mut ctl.ctl.diag.led_restarts);
+                watchdog::feed();
+                let good = leds.init().is_ok();
+                if !good {
+                    bump(&mut ctl.ctl.diag.led_errors);
+                }
+                led_health.restarted(ms, good);
+                mouse.leds_lost();
+            }
+            None => {}
+        }
+        let sensor_missing = sensor_script.is_none() || !sensor_health.is_up();
+        if let Some(colours) = mouse.leds(&mut ctl.ctl, ms, sensor_missing) {
+            if !led_health.is_up() {
+                mouse.leds_lost();
+            } else if leds.set_zone_colours(&colours).is_err() {
+                defmt::warn!("LED driver write failed");
+                bump(&mut ctl.ctl.diag.led_errors);
+                led_health.failed(ms);
+                mouse.leds_lost();
             }
         }
 
-        // --- Event report (control interface)
-        let state_now = ctl.ctl.event_report(0);
-        if state_now[2..] != event_state[2..] {
-            event_flags |= event::STATE;
-            event_state = state_now;
-        }
-        if ctl.ctl.settings != event_settings {
-            event_flags |= event::SETTINGS;
-            event_settings = ctl.ctl.settings;
-        }
-        if !configured {
-            event_flags = 0;
-        } else if event_flags != 0 {
-            // Retried every tick until the host reads the previous one.
-            if ctl.send_event(&ctl.ctl.event_report(event_flags)).is_ok() {
-                event_flags = 0;
+        // --- Status for the host
+        ctl.ctl.sensor_init.running = sensor_up;
+        let d = &mut ctl.ctl.diag;
+        d.sensor_id = sensor_id;
+        d.set_status(status::SENSOR_UP, sensor_up);
+        d.set_status(status::LEDS_UP, led_health.is_up());
+        d.set_status(status::REMOTE_WAKEUP, usb.remote_wakeup);
+
+        // --- Event report (control interface): retried until the host reads
+        if let Some(e) = mouse.event(&ctl.ctl) {
+            if ctl.send_event(&e).is_ok() {
+                mouse.event_sent();
             }
         }
 
-        // --- Report
-        if !configured {
-            motion.clear();
-            sent_buttons = 0;
-            continue;
-        }
-        if motion.is_empty() && hid_buttons == sent_buttons {
-            continue;
-        }
-        if ms.wrapping_sub(last_report) < u32::from(input_cfg.poll_ms) {
-            continue; // report rate limit: keep accumulating
-        }
+        // --- Mouse report
         let boot = matches!(hid.get_protocol_mode(), Ok(HidProtocolMode::Boot));
-        let (x, y, w) = if boot {
-            motion.peek(127, 0)
-        } else {
-            motion.peek(i16::MAX, 127)
-        };
-        let report = MouseReport {
-            buttons: hid_buttons,
-            x,
-            y,
-            wheel: w,
-            pan: 0,
-        };
-        let res = if boot {
-            hid.push_raw_input(&report.to_boot_bytes())
-        } else {
-            hid.push_raw_input(&report.to_bytes())
-        };
-        match res {
-            Ok(_) => {
-                motion.commit(x, y, w);
-                if boot {
-                    // Boot reports have no wheel; drop it rather than queue.
-                    let (_, _, rest) = motion.peek(0, 127);
-                    motion.commit(0, 0, rest);
-                }
-                sent_buttons = hid_buttons;
-                last_report = ms;
+        if let Some(r) = mouse.report(ms, boot) {
+            if hid.push_raw_input(r.bytes()).is_ok() {
+                mouse.report_sent(ms, &r);
+            } // else WouldBlock: keep accumulating
+        }
+
+        // --- Save settings (when the mouse is still)
+        if let Some(s) = mouse.save(&ctl.ctl, ms) {
+            watchdog::feed();
+            let ok = store.save(&s).is_ok();
+            if ok {
+                bump(&mut ctl.ctl.diag.saves);
+            } else {
+                defmt::warn!("settings save failed");
+                bump(&mut ctl.ctl.diag.save_failures);
             }
-            Err(UsbError::WouldBlock) => {} // keep accumulating
-            Err(_) => {}
+            mouse.saved(ms, s, ok);
+        }
+
+        // --- Tick length (from the scheduled start)
+        let took = timer::now_us().wrapping_sub(next_tick.wrapping_sub(1000));
+        let d = &mut ctl.ctl.diag;
+        d.max_tick_us = d.max_tick_us.max(took.min(u32::from(u16::MAX)) as u16);
+        if took > 1000 {
+            bump(&mut d.long_ticks);
         }
     }
 }

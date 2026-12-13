@@ -36,12 +36,12 @@ pub const WHEEL_DEBOUNCE_SAMPLES: u8 = 3;
 /// learning shifted detents (ms). Long enough that slowly scrolling through
 /// a detent does not count.
 pub const WHEEL_REST_MS: u32 = 150;
-/// LED frame period (ms): effects animate at 50 Hz; the I2C write only
-/// happens when a colour changes.
-pub const LED_FRAME_MS: u32 = 20;
-/// Settings are written to flash this long after the last change (ms), so a
-/// burst of DPI clicks costs one flash write.
-pub const SAVE_DELAY_MS: u32 = 2000;
+// LED frame period and settings save timing: `da2_logic::mouse`.
+
+/// How long P0_1 is held low before the buttons are sampled (µs): the
+/// optical switches need it to read. It is lowered this long before each
+/// tick, while the loop is otherwise idle, so the tick never waits for it.
+pub const BUTTON_SETTLE_US: u32 = 100;
 
 /// Wheel sampling period (µs). Fast enough for quick spins, slow enough to
 /// skip most contact bounce. VERIFY: open-questions #20.

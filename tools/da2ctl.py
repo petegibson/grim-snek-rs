@@ -50,10 +50,13 @@ ID_CAPS, CAPS_LEN, ID_EVENT, EVENT_LEN = 0x04, 36, 0x05, 5
 ID_PROFILE_EXT, PROFILE_EXT_LEN = 0x18, 25
 ID_INDICATORS, INDICATORS_LEN = 0x22, 4
 ID_SENSOR, SENSOR_LEN = 0x32, 3
-ID_INPUT, INPUT_LEN = 0x33, 4
+ID_INPUT = 0x33
+ID_BUILD, BUILD_LEN, ID_DIAG, DIAG_LEN = 0x06, 32, 0x07, 26
+RESET_CAUSES = ["power-on", "reset pin", "watchdog", "brown-out", "software"]
 RATES = {1000: 1, 500: 2, 250: 4, 125: 8}
 FEATURES = ["profiles", "profile-ext", "host-led", "led-idle", "indicators", "wheel-log",
-            "wheel-config", "sensor", "input", "sensor-init", "events", "xy-cpi", "macros", "screen-y"]
+            "wheel-config", "sensor", "input", "sensor-init", "events", "xy-cpi", "macros", "screen-y",
+            "diagnostics", "eager-debounce"]
 LEN = {ID_INFO: 7, ID_STATE: 3, ID_COMMAND: 1, ID_LED: 15}
 PROFILE_LEN = 24
 NUM_PROFILES = 3
@@ -218,10 +221,37 @@ def show_sensor_cfg(r):
     print(f"sensor: orientation {', '.join(names) or 'normal'}, rotation {rot} degrees, Y CPI along {yaxis}")
 
 
+def protocol(dev):
+    return dev.get(ID_INFO, LEN[ID_INFO])[0]
+
+
+def input_len(dev):
+    """Report 0x33 gained a flags byte in protocol 6."""
+    return 5 if protocol(dev) >= 6 else 4
+
+
 def show_input(r):
     rate = {v: k for k, v in RATES.items()}.get(r[0], f"{r[0]} ms")
-    print(f"input: {rate} Hz reports; debounce: optical lockout {r[1]} ms, "
-          f"press {r[2]} ms, release {r[3]} ms")
+    eager = len(r) > 4 and r[4] & 1
+    mech = (f"eager (lockout {r[2]} ms after press, {r[3]} ms after release)" if eager
+            else f"stable for {r[2]} ms to press, {r[3]} ms to release")
+    print(f"input: {rate} Hz reports; optical buttons: lockout {r[1]} ms; "
+          f"mechanical buttons: {mech}")
+
+
+def show_diag(build, d):
+    cause = ", ".join(n for b, n in enumerate(RESET_CAUSES) if d[0] >> b & 1) or "unknown"
+    up = struct.unpack_from("<I", d, 4)[0]
+    (s_err, s_restart, l_err, l_restart, saves, save_fail, max_tick, long_ticks,
+     wakeups) = struct.unpack_from("<9H", d, 8)
+    flag = lambda bit: "yes" if d[1] & bit else "no"
+    print(f"build {build}")
+    print(f"up {up // 3600}h{up // 60 % 60:02}m{up % 60:02}s; last reset: {cause}")
+    print(f"sensor: running {flag(1)}, product ID 0x{d[2]:02x}, {s_err} errors, {s_restart} restarts")
+    print(f"LED driver: running {flag(2)}, {l_err} errors, {l_restart} restarts")
+    print(f"settings: {saves} saves, {save_fail} failed")
+    print(f"main loop: longest tick {max_tick} µs, {long_ticks} ticks over 1 ms")
+    print(f"remote wakeup: allowed by host {flag(4)}, {wakeups} signalled")
 
 
 def show_caps(c):
@@ -454,6 +484,11 @@ def main():
     sp.add_argument("--lockout", type=int, help="left/right (optical) lockout ms, 0-30")
     sp.add_argument("--press", type=int, help="other buttons: press debounce ms, 1-30")
     sp.add_argument("--release", type=int, help="other buttons: release debounce ms, 1-30")
+    sp.add_argument("--mechanical", choices=["stable", "eager"],
+                    help="other buttons: report once stable (default), or at once then lock out "
+                         "for the press/release time (faster, but a noise spike counts as a click)")
+    sp = sub.add_parser("diag", help="show the firmware build, health and error counters")
+    sp.add_argument("--clear", action="store_true", help="zero the counters first")
     sub.add_parser("caps", help="show the capabilities report")
     sub.add_parser("watch", help="print change notifications from the mouse")
     sub.add_parser("motion", help="add up pointer counts, in mm at the current CPI, to check X/Y sensitivity")
@@ -470,7 +505,10 @@ def main():
     if args.cmd == "info":
         info = dev.get(ID_INFO, LEN[ID_INFO])
         active, stage, macro = dev.get(ID_STATE, LEN[ID_STATE])
-        print(f"firmware {info[4]}.{info[5]}.{info[6]}, protocol {info[0]}, macro {MACRO_STATES[macro]}")
+        build = ""
+        if info[0] >= 6:
+            build = " (" + dev.get(ID_BUILD, BUILD_LEN).rstrip(b"\0").decode(errors="replace") + ")"
+        print(f"firmware {info[4]}.{info[5]}.{info[6]}{build}, protocol {info[0]}, macro {MACRO_STATES[macro]}")
         for i in range(info[1]):
             ext = dev.get(ID_PROFILE_EXT + i, PROFILE_EXT_LEN) if info[0] >= 5 else None
             show_profile(i, dev.get(ID_PROFILE + i, PROFILE_LEN), i == active, ext)
@@ -481,7 +519,7 @@ def main():
         if info[0] >= 5:
             show_indicators(dev.get(ID_INDICATORS, INDICATORS_LEN))
             show_sensor_cfg(dev.get(ID_SENSOR, SENSOR_LEN))
-            show_input(dev.get(ID_INPUT, INPUT_LEN))
+            show_input(dev.get(ID_INPUT, 5 if info[0] >= 6 else 4))
         if info[0] >= 3:
             show_sensor(dev)
     elif args.cmd == "select":
@@ -592,6 +630,13 @@ def main():
         show_idle(dev.get(ID_LED_IDLE, LED_IDLE_LEN))
     elif args.cmd == "motion":
         motion(dev)
+    elif args.cmd == "diag":
+        if protocol(dev) < 6:
+            sys.exit("diag needs firmware with protocol 6")
+        if args.clear:
+            dev.set(ID_DIAG, bytes(DIAG_LEN))
+        build = dev.get(ID_BUILD, BUILD_LEN).rstrip(b"\0").decode(errors="replace")
+        show_diag(build, dev.get(ID_DIAG, DIAG_LEN))
     elif args.cmd in ("indicators", "sensor", "input", "caps", "watch"):
         if dev.get(ID_INFO, LEN[ID_INFO])[0] < 5:
             sys.exit(f"{args.cmd} needs firmware with protocol 5")
@@ -624,16 +669,21 @@ def main():
                 dev.set(ID_SENSOR, new)
             show_sensor_cfg(dev.get(ID_SENSOR, SENSOR_LEN))
         else:
-            r = bytearray(dev.get(ID_INPUT, INPUT_LEN))
+            n = input_len(dev)
+            r = bytearray(dev.get(ID_INPUT, n))
             new = bytearray(r)
             if args.rate:
                 new[0] = RATES[args.rate]
             for i, val in [(1, args.lockout), (2, args.press), (3, args.release)]:
                 if val is not None:
                     new[i] = val
+            if args.mechanical:
+                if n < 5:
+                    sys.exit("--mechanical needs firmware with protocol 6")
+                new[4] = new[4] | 1 if args.mechanical == "eager" else new[4] & ~1
             if new != r:
                 dev.set(ID_INPUT, new)
-            show_input(dev.get(ID_INPUT, INPUT_LEN))
+            show_input(dev.get(ID_INPUT, n))
     elif args.cmd == "sensor-init":
         sensor_init(dev, args)
     elif args.cmd == "wheel-log":

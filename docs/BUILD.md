@@ -53,6 +53,22 @@ mode and then:
 - firmware: ELF → app package (`boot-and-flash.md`); fails if the app reaches
   the sensor page.
 
+CI (`.github/workflows/ci.yml`) runs `just test` and `just build` on every
+push and pull request and keeps the images as an artifact.
+
+### Versions
+
+The firmware reports two versions: the Cargo version (`version` in the
+workspace `Cargo.toml`, report `0x01`) and its build, the output of
+`git describe --tags --dirty` at build time (report `0x06`, e.g.
+`v0.2.0-3-g1a2b3c4-dirty`; `da2ctl.py info` and `diag` show it). To
+release, bump the Cargo version, commit, and tag that commit
+`v<version>`. The MCU build warns while the latest tag does not match the
+Cargo version, and when there is no tag. The build string is refreshed
+when the commit, the tags or the Rust sources change; editing only other
+files (docs) does not rebuild, so the *dirty* mark can lag until the next
+source change.
+
 Other commands:
 
 ```sh

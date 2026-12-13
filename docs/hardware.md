@@ -58,8 +58,9 @@ button are still available for a boot chord while the case is open.
 
 Left and right click (optical) read correctly only while **P0_1 is low**
 [verified: with P0_1 held high they never changed; with P0_1 driven low for
-100 µs before each sample, then restored high, both work]. The firmware does
-this every 1 ms scan. The circuit behind P0_1 is not traced.
+100 µs before each sample, then restored high, both work]. The firmware
+lowers it 100 µs before each 1 ms tick, while the loop is otherwise idle,
+so sampling never waits. The circuit behind P0_1 is not traced.
 
 Debounce: stock firmware debounces press and release separately with
 configurable times and has a faster path for left/right. Left/right are **optical**
@@ -67,7 +68,8 @@ switches (no mechanical bounce); the rest are mechanical (Changfeng MS11 side
 switches per teardown). A ~2–5 ms debounce on mechanical inputs and immediate
 reporting on left/right is a reasonable starting point; the firmware uses
 1 ms lockout (left/right) and 3 ms press / 5 ms release (others) by
-default, adjustable with `da2ctl.py input` (`host-protocol.md`).
+default, adjustable with `da2ctl.py input` (`host-protocol.md`), which can
+also make the mechanical buttons eager (report at once, then lock out).
 
 P0_10: configured as input + pull-up, never read [firmware]. Treat as spare.
 

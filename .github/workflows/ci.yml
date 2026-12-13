@@ -1,0 +1,26 @@
+# Host tests, lints and the firmware images on every push and pull request.
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # the firmware's build string comes from git describe (tags)
+      - name: Rust toolchain (rust-toolchain.toml)
+        run: rustup toolchain install
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: just
+      - uses: Swatinem/rust-cache@v2
+      - run: just test
+      - run: just build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: grim-snek-images
+          path: target/dist/

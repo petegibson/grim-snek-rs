@@ -220,6 +220,16 @@ impl UsbBus {
     }
 }
 
+impl UsbBus {
+    /// Signals remote wakeup to a suspended host (UM11071 DEVCMDSTAT:
+    /// writing 0 to DSUS while suspended and connected). Only call it when
+    /// the host enabled remote wakeup and the bus has been suspended for at
+    /// least 5 ms; it has no effect otherwise.
+    pub fn remote_wakeup(&self) {
+        devcmdstat_update(DSUS, 0);
+    }
+}
+
 impl usb_device::bus::UsbBus for UsbBus {
     /// UM11071: the new address must be programmed before the status stage
     /// of SET_ADDRESS completes (same as lpc55-hal).
@@ -400,7 +410,7 @@ impl usb_device::bus::UsbBus for UsbBus {
     }
 
     fn suspend(&self) {
-        // Nothing to power down yet (milestone 10).
+        // The application powers down what it can (sensor, LEDs).
     }
 
     fn resume(&self) {}

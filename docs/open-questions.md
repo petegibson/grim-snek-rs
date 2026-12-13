@@ -30,7 +30,7 @@ Code locations are marked `// VERIFY:` with the item number.
 | 16 | Is the sensor's MOTION output (PAW3395 pin 9) wired to the MCU (P0_10?) | Continuity check; would allow motion-triggered reads |
 | 17 | USB0 controller DMA from SRAM0: endpoint list and buffers are in `.bss` (SRAM0, DATABUFSTART = `0x2000_0000`). Confirm USB0 can master SRAM0 on LPC51U68 (no dedicated USB RAM is used) | First enumeration |
 | 18 | I2C pull-ups on SCL/SDA (P0_25/P0_26 are true open-drain I2C pads without internal pull-ups) | Meter; LED init failure is logged and non-fatal |
-| 19 | P0_1: held high, driven low for 100 µs around each button sample [verified: left/right work only this way] | Trace the circuit |
+| 19 | P0_1: held high, driven low for 100 µs before each button sample [verified: left/right work only this way] | Trace the circuit |
 | 20 | Scroll wheel: sampled every 250 µs; is that enough to avoid both missed transitions and contact bounce on the encoder? | `evtest` with fast spins; adjust `WHEEL_SAMPLE_US` |
 | 21 | USB ISP on this board: P0_31 is driven **low** by our firmware as a stock-level output. The ROM samples it only at reset (where the pin is back to its pull-up), so normal boot is unaffected — confirm | First reflash cycle |
 | 22 | Debounce values (left/right immediate with 1 ms lockout; others 3 ms press / 5 ms release) | Scope a mechanical switch; the values are settings now (`da2ctl.py input`), so only the defaults in `da2-logic/src/input.rs` need tuning |

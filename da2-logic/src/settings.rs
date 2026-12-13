@@ -16,7 +16,7 @@ use crate::buttons::{SIDE_BACK_INPUT, SIDE_FORWARD_INPUT};
 use crate::detent::{WheelConfig, CONFIG_LEN as WHEEL_LEN};
 use crate::dpi::Rgb;
 use crate::idle::{IdleConfig, CONFIG_LEN as IDLE_LEN};
-use crate::input::{InputConfig, CONFIG_LEN as INPUT_LEN};
+use crate::input::{InputConfig, CONFIG_LEN as INPUT_LEN, CONFIG_V1_LEN as INPUT_V1_LEN};
 use crate::lighting::{Indicators, ProfileLighting, INDICATORS_LEN, PROFILE_LIGHTING_LEN};
 use crate::orient::{SensorConfig, CONFIG_LEN as SENSOR_LEN};
 use crate::paw3399::{CPI_MAX, CPI_MIN, CPI_STEP};
@@ -33,10 +33,12 @@ const SETTINGS_V2_LEN: usize = SETTINGS_V1_LEN + WHEEL_LEN;
 const SETTINGS_V3_LEN: usize = SETTINGS_V2_LEN + IDLE_LEN;
 /// Encoded size of one profile extension.
 pub const PROFILE_EXT_LEN: usize = PROFILE_LIGHTING_LEN + 2 + 2 * MAX_STAGES;
-/// Encoded size of [`Settings`]: version 3 + profile extensions,
-/// indicators, sensor orientation and input timing.
-pub const SETTINGS_LEN: usize =
-    SETTINGS_V3_LEN + NUM_PROFILES * PROFILE_EXT_LEN + INDICATORS_LEN + SENSOR_LEN + INPUT_LEN;
+/// Encoded size of format version 4 settings: version 3 + profile
+/// extensions, indicators, sensor orientation and input timing.
+const SETTINGS_V4_LEN: usize =
+    SETTINGS_V3_LEN + NUM_PROFILES * PROFILE_EXT_LEN + INDICATORS_LEN + SENSOR_LEN + INPUT_V1_LEN;
+/// Encoded size of [`Settings`]: version 4 + the input flags byte.
+pub const SETTINGS_LEN: usize = SETTINGS_V4_LEN - INPUT_V1_LEN + INPUT_LEN;
 
 /// Flash page size (UM11071: 256-byte page erase / program).
 pub const PAGE_LEN: usize = 256;
@@ -45,9 +47,9 @@ pub const STORE_PAGES: usize = 32;
 const MAGIC: &[u8; 4] = b"GSNK";
 /// Version 2 added the wheel configuration, version 3 the LED idle
 /// configuration, version 4 the profile extensions, indicators, sensor
-/// orientation and input timing; older pages still load, with the defaults
-/// for what they lack.
-const FORMAT_VERSION: u8 = 4;
+/// orientation and input timing, version 5 the input flags; older pages
+/// still load, with the defaults for what they lack.
+const FORMAT_VERSION: u8 = 5;
 /// magic + version + seq
 const HEADER_LEN: usize = 4 + 1 + 4;
 // Settings and their CRC fit in one page.
@@ -303,11 +305,11 @@ impl Settings {
     }
 
     /// Decodes [`SETTINGS_LEN`] bytes, or the shorter encodings of format
-    /// versions 1 to 3 (defaults for the missing parts).
+    /// versions 1 to 4 (defaults for the missing parts).
     pub fn decode(b: &[u8]) -> Option<Self> {
         if !matches!(
             b.len(),
-            SETTINGS_V1_LEN | SETTINGS_V2_LEN | SETTINGS_V3_LEN | SETTINGS_LEN
+            SETTINGS_V1_LEN | SETTINGS_V2_LEN | SETTINGS_V3_LEN | SETTINGS_V4_LEN | SETTINGS_LEN
         ) {
             return None;
         }
@@ -330,7 +332,7 @@ impl Settings {
             d.lighting = ProfileLighting::uniform(Rgb::new(base[0], base[1], base[2]));
             *p = d.with_base(base)?;
         }
-        if b.len() == SETTINGS_LEN {
+        if b.len() >= SETTINGS_V4_LEN {
             let mut o = SETTINGS_V3_LEN;
             for p in s.profiles.iter_mut() {
                 *p = p.with_ext(&b[o..o + PROFILE_EXT_LEN])?;
@@ -340,7 +342,7 @@ impl Settings {
             o += INDICATORS_LEN;
             s.sensor = SensorConfig::decode(&b[o..o + SENSOR_LEN])?;
             o += SENSOR_LEN;
-            s.input = InputConfig::decode(&b[o..o + INPUT_LEN])?;
+            s.input = InputConfig::decode(&b[o..])?;
         }
         Some(Settings {
             active: b[0],
@@ -370,6 +372,7 @@ pub fn decode_page(page: &[u8]) -> Option<(u32, Settings)> {
         1 => SETTINGS_V1_LEN,
         2 => SETTINGS_V2_LEN,
         3 => SETTINGS_V3_LEN,
+        4 => SETTINGS_V4_LEN,
         &FORMAT_VERSION => SETTINGS_LEN,
         _ => return None,
     };
@@ -470,8 +473,24 @@ mod tests {
     }
 
     #[test]
-    fn format_4_round_trips_everything() {
+    fn version_4_pages_load_without_input_flags() {
         let mut s = Settings::default();
+        s.input.press_ms = 7;
+        let end = HEADER_LEN + SETTINGS_V4_LEN;
+        let mut page = [0xffu8; PAGE_LEN];
+        page[..4].copy_from_slice(MAGIC);
+        page[4] = 4;
+        page[5..9].copy_from_slice(&4u32.to_le_bytes());
+        page[HEADER_LEN..end].copy_from_slice(&s.encode()[..SETTINGS_V4_LEN]);
+        let crc = crc32(&page[..end]);
+        page[end..end + 4].copy_from_slice(&crc.to_le_bytes());
+        assert_eq!(decode_page(&page), Some((4, s)));
+    }
+
+    #[test]
+    fn format_5_round_trips_everything() {
+        let mut s = Settings::default();
+        s.input.mech_eager = true;
         s.profiles[1].shift_cpi = 300;
         s.profiles[2].cpi_y[1] = 800;
         s.indicators.dpi = false;

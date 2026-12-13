@@ -99,10 +99,10 @@ impl Idle {
 
     /// Sensor motion `(dx, dy)`; counts as activity once the net movement
     /// within a window reaches `threshold` counts
-    /// ([`IdleConfig::wake_counts`]).
-    pub fn motion(&mut self, now: u32, dx: i16, dy: i16, threshold: u32) {
+    /// ([`IdleConfig::wake_counts`]). True if it did.
+    pub fn motion(&mut self, now: u32, dx: i16, dy: i16, threshold: u32) -> bool {
         if dx == 0 && dy == 0 {
-            return;
+            return false;
         }
         let (start, x, y) = match self.window {
             Some((start, x, y)) if now.wrapping_sub(start) < MOTION_WINDOW_MS => (start, x, y),
@@ -114,8 +114,10 @@ impl Idle {
         if d2 >= i64::from(threshold).pow(2) {
             self.activity(now);
             self.window = None;
+            true
         } else {
             self.window = Some((start, x, y));
+            false
         }
     }
 
