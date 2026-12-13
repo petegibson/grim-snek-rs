@@ -52,9 +52,10 @@ ROM's USB mass storage mode leaves them off.
 
 ## Before installing: back up the stock firmware
 
-> **Untested:** `just backup` and `just install-bootloader` have not yet been
-> run end to end on a mouse (the drive commands they use have). Check the
-> output of each step.
+> `just install-bootloader` (with its `just backup`) and
+> `just backup-persistent` / `restore-persistent` have been run end to end
+> reinstalling the bootloader over Grim Snek [verified]. A backup of the
+> *stock* firmware through these recipes has not; check each step's output.
 
 The stock firmware is the only way back, and your own sensor power-up script
 comes out of it. Get the mouse into ROM USB mass storage: unplug it, hold
