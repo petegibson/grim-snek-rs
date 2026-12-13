@@ -68,6 +68,8 @@ pub struct Is31fl3206<I2C, P, D> {
     delay: D,
     zones: &'static [ChannelMap],
     brightness: u8,
+    /// LED control registers as last written (`None`: not since `new`).
+    ctrl: Option<[u8; NUM_CHANNELS]>,
 }
 
 impl<I2C: I2c, P: OutputPin, D: DelayNs> Is31fl3206<I2C, P, D> {
@@ -78,6 +80,7 @@ impl<I2C: I2c, P: OutputPin, D: DelayNs> Is31fl3206<I2C, P, D> {
             delay,
             zones,
             brightness: DEFAULT_BRIGHTNESS,
+            ctrl: None,
         }
     }
 
@@ -120,16 +123,62 @@ impl<I2C: I2c, P: OutputPin, D: DelayNs> Is31fl3206<I2C, P, D> {
         self.write(&[reg::RESET, 0x00])?;
         self.write(&[reg::SHUTDOWN, 0x01])?;
 
-        let mut ctrl = [0u8; 1 + NUM_CHANNELS];
-        ctrl[0] = reg::LED_CTRL_BASE;
-        ctrl[1..].copy_from_slice(&on);
-        self.write(&ctrl)?;
+        self.ctrl = None;
+        self.write_ctrl(on)?;
 
         self.set_colour(Rgb::new(0, 0, 0))
     }
 
+    /// Writes the LED control registers if they differ from the last write.
+    fn write_ctrl(&mut self, ctrl: [u8; NUM_CHANNELS]) -> Result<(), Error<I2C::Error>> {
+        if self.ctrl == Some(ctrl) {
+            return Ok(());
+        }
+        let mut b = [0u8; 1 + NUM_CHANNELS];
+        b[0] = reg::LED_CTRL_BASE;
+        b[1..].copy_from_slice(&ctrl);
+        self.write(&b)?;
+        self.ctrl = Some(ctrl);
+        Ok(())
+    }
+
+    /// Back to full current on the mapped channels after [`Self::set_outputs`].
+    fn full_current(&mut self) -> Result<(), Error<I2C::Error>> {
+        if self.ctrl.is_some() {
+            let on = self.per_channel([LED_CTRL_ON; 3])?;
+            self.write_ctrl(on)?;
+        }
+        Ok(())
+    }
+
+    /// Sets every output's PWM and current scaling (`crate::dither`), zone
+    /// `i` from `out[i]`, and latches both together. The LED control
+    /// registers are only rewritten when they change; an output that is
+    /// off keeps its scaling, so dithering to and from off does not touch
+    /// them.
+    pub fn set_outputs(&mut self, out: &[[crate::dither::Out; 3]]) -> Result<(), Error<I2C::Error>> {
+        self.per_channel([0; 3])?; // validates the map
+        let mut ctrl = self.ctrl.unwrap_or([0; NUM_CHANNELS]);
+        let mut pwm = [0u8; 1 + NUM_CHANNELS];
+        pwm[0] = reg::PWM_BASE;
+        for (i, m) in self.zones.iter().enumerate() {
+            let o = out.get(i).copied().unwrap_or_default();
+            for (n, o) in [m.r, m.g, m.b].into_iter().zip(o) {
+                let n = n as usize;
+                pwm[n] = o.pwm;
+                if o.pwm != 0 || ctrl[n - 1] == 0 {
+                    ctrl[n - 1] = o.ctrl;
+                }
+            }
+        }
+        self.write_ctrl(ctrl)?;
+        self.write(&pwm)?;
+        self.write(&[reg::UPDATE, 0x00])
+    }
+
     /// Sets every zone to the colour (scaled by the brightness) and latches it.
     pub fn set_colour(&mut self, c: Rgb) -> Result<(), Error<I2C::Error>> {
+        self.full_current()?;
         let rgb = [c.r, c.g, c.b].map(|v| scale(v, self.brightness));
         let mut pwm = [0u8; 1 + NUM_CHANNELS];
         pwm[0] = reg::PWM_BASE;
@@ -148,6 +197,7 @@ impl<I2C: I2c, P: OutputPin, D: DelayNs> Is31fl3206<I2C, P, D> {
 
     pub fn set_zone_colours(&mut self, colours: &[Rgb]) -> Result<(), Error<I2C::Error>> {
         self.per_channel([0; 3])?; // validates the map
+        self.full_current()?;
         let mut pwm = [0u8; 1 + NUM_CHANNELS];
         pwm[0] = reg::PWM_BASE;
         for (i, m) in self.zones.iter().enumerate() {
@@ -277,6 +327,36 @@ mod tests {
         let mut d = drv(BOTTOM);
         d.set_colour(Rgb::new(255, 0, 0)).unwrap();
         assert_eq!(d.release().0.writes[0].1[1], DEFAULT_BRIGHTNESS);
+    }
+
+    #[test]
+    fn outputs_set_pwm_and_scaling_and_rewrite_scaling_only_on_change() {
+        use crate::dither::Out;
+        let mut d = drv_zones(DEFAULT_ZONES);
+        d.init().unwrap();
+        let o = |pwm, ctrl| Out { pwm, ctrl };
+        let mut out = [[Out::default(); 3]; 3];
+        out[1] = [o(2, 0x13), o(0, 0x10), o(255, 0x10)];
+        d.set_outputs(&out).unwrap();
+        out[1][0] = o(3, 0x13); // PWM only
+        d.set_outputs(&out).unwrap();
+        out[1][0] = o(0, 0x10); // off: keeps its scaling
+        d.set_outputs(&out).unwrap();
+        d.set_colour(Rgb::new(1, 1, 1)).unwrap(); // back to full current
+        let (i2c, _, _) = d.release();
+        let w: Vec<_> = i2c.writes.into_iter().skip(5).map(|(_, b)| b).collect();
+        let mut ctrl = vec![reg::LED_CTRL_BASE];
+        ctrl.extend([0x10, 0x10, 0x10, 0x13, 0x10, 0x10, 0x10, 0x10, 0x10, 0, 0, 0]);
+        assert_eq!(w[0], ctrl);
+        let mut pwm = vec![reg::PWM_BASE];
+        pwm.extend([0, 0, 0, 2, 0, 255, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(w[1], pwm);
+        assert_eq!(w[2], [reg::UPDATE, 0]);
+        assert_eq!(w[3][..5], [reg::PWM_BASE, 0, 0, 0, 3]);
+        assert_eq!(w[5][..5], [reg::PWM_BASE, 0, 0, 0, 0]);
+        assert_eq!(w[6], [reg::UPDATE, 0]);
+        assert_eq!(w[7][..5], [reg::LED_CTRL_BASE, 0x10, 0x10, 0x10, 0x10]);
+        assert_eq!(w.len(), 10);
     }
 
     #[test]

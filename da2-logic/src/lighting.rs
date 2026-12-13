@@ -21,7 +21,6 @@
 //! Output order matches `is31fl3206::DEFAULT_ZONES`: bottom, logo, wheel.
 
 use crate::dpi::Rgb;
-use crate::is31fl3206::scale;
 use crate::macro_rec::State as MacroState;
 
 pub const NUM_ZONES: usize = 3;
@@ -234,8 +233,49 @@ fn triangle(now: u32, period: u32) -> u8 {
     (v.min(half) * 255 / half) as u8
 }
 
-fn scaled(c: Rgb, b: u8) -> Rgb {
-    Rgb::new(scale(c.r, b), scale(c.g, b), scale(c.b, b))
+/// LED outputs, red, green, blue per zone, at 16 bits (65535 = full
+/// PWM): [`Lighting::render_levels`], for `crate::dither`.
+pub type Levels = [[u16; 3]; NUM_ZONES];
+
+/// One LED before rounding: a colour and a gain (65535 = full), so
+/// brightness, effects and the idle fade multiply without losing the
+/// low end to 8-bit rounding at each step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Px {
+    c: Rgb,
+    g: u16,
+}
+
+const DARK: Px = Px {
+    c: Rgb::new(0, 0, 0),
+    g: 0,
+};
+
+/// `c` at brightness `b`.
+const fn px(c: Rgb, b: u8) -> Px {
+    Px {
+        c,
+        g: b as u16 * 257,
+    }
+}
+
+impl Px {
+    /// Further dimmed by `b` (255 = unchanged).
+    fn dim(self, b: u8) -> Px {
+        Px {
+            c: self.c,
+            g: ((u32::from(self.g) * u32::from(b) + 127) / 255) as u16,
+        }
+    }
+
+    fn level(self) -> [u16; 3] {
+        [self.c.r, self.c.g, self.c.b].map(|v| ((u32::from(v) * u32::from(self.g) + 127) / 255) as u16)
+    }
+}
+
+/// A 16-bit level rounded to 8 bits.
+fn to_u8(l: u16) -> u8 {
+    ((u32::from(l) * 255 + 32767) / 65535) as u8
 }
 
 /// Fully saturated colour at hue `h` (0..1536 = one turn).
@@ -266,25 +306,24 @@ fn animate(
     zones: [Rgb; NUM_ZONES],
     phase: [u8; NUM_ZONES],
     brightness: u8,
-) -> [Rgb; NUM_ZONES] {
+) -> [Px; NUM_ZONES] {
     let period = u32::from(period_ms).max(2);
-    let mut out = [Rgb::new(0, 0, 0); NUM_ZONES];
+    let mut out = [DARK; NUM_ZONES];
     for (i, o) in out.iter_mut().enumerate() {
         // Behind by phase: add the rest of the period instead of
         // subtracting, so `t` never underflows.
         let behind = u32::from(phase[i]) * period / 256;
         let p = (t % period + period - behind) % period;
         *o = match effect {
-            Effect::Solid => scaled(zones[i], brightness),
-            Effect::Blink if p < period / 2 => scaled(zones[i], brightness),
-            Effect::Blink => Rgb::new(0, 0, 0),
-            Effect::Breathe => scaled(zones[i], scale(brightness, triangle(p, period))),
-            Effect::Spectrum => scaled(hue(p * 1536 / period), brightness),
+            Effect::Solid => px(zones[i], brightness),
+            Effect::Blink if p < period / 2 => px(zones[i], brightness),
+            Effect::Blink => DARK,
+            Effect::Breathe => px(zones[i], brightness).dim(triangle(p, period)),
+            Effect::Spectrum => px(hue(p * 1536 / period), brightness),
             Effect::Fade => {
                 let x = p * NUM_ZONES as u32 * 256 / period;
                 let seg = (x / 256) as usize;
-                let c = mix(zones[seg], zones[(seg + 1) % NUM_ZONES], x % 256);
-                scaled(c, brightness)
+                px(mix(zones[seg], zones[(seg + 1) % NUM_ZONES], x % 256), brightness)
             }
         };
     }
@@ -314,9 +353,14 @@ impl Lighting {
         self.dpi = None;
     }
 
-    /// Computes the LED colours (final PWM values) for `now`.
+    /// The LED colours (final PWM values, rounded to 8 bits) for `now`.
     pub fn render(&mut self, now: u32, f: &Frame) -> [Rgb; NUM_ZONES] {
-        const OFF: Rgb = Rgb::new(0, 0, 0);
+        self.render_levels(now, f).map(|[r, g, b]| Rgb::new(to_u8(r), to_u8(g), to_u8(b)))
+    }
+
+    /// The LED outputs for `now` at 16 bits.
+    pub fn render_levels(&mut self, now: u32, f: &Frame) -> Levels {
+        const OFF: Px = DARK;
         // Expire timed states.
         if let Some((l, at)) = self.host {
             if l.timeout_s != 0 && now.wrapping_sub(at) >= u32::from(l.timeout_s) * 1000 {
@@ -336,23 +380,26 @@ impl Lighting {
         }
 
         if f.suspended {
-            return [OFF; NUM_ZONES];
+            return [[0; 3]; NUM_ZONES];
         }
         let flash_b = f.brightness.max(FLASH_MIN_BRIGHTNESS);
         if let Some(at) = self.profile {
             let on = (now.wrapping_sub(at) / PROFILE_BLINK_MS).is_multiple_of(2);
-            let c = if on { scaled(f.colour, flash_b) } else { OFF };
-            return [c; NUM_ZONES];
+            let c = if on { px(f.colour, flash_b) } else { OFF };
+            return [c.level(); NUM_ZONES];
         }
 
         let mut out = match f.macro_state {
             MacroState::Recording => {
-                [Rgb::new(scale(triangle(now, RECORD_PERIOD_MS), RECORD_PEAK), 0, 0); NUM_ZONES]
+                [px(Rgb::new(255, 0, 0), RECORD_PEAK).dim(triangle(now, RECORD_PERIOD_MS)); NUM_ZONES]
             }
             MacroState::Playing => {
-                let span = PLAY_PEAK - PLAY_LOW;
-                let g = PLAY_LOW + scale(triangle(now, PLAY_PERIOD_MS), span);
-                [Rgb::new(0, g, 0); NUM_ZONES]
+                let span = u32::from(PLAY_PEAK - PLAY_LOW) * 257;
+                let g = u32::from(PLAY_LOW) * 257 + u32::from(triangle(now, PLAY_PERIOD_MS)) * span / 255;
+                [Px {
+                    c: Rgb::new(0, 255, 0),
+                    g: g as u16,
+                }; NUM_ZONES]
             }
             MacroState::Empty | MacroState::Paused => match self.host {
                 Some((l, at)) => animate(
@@ -377,23 +424,24 @@ impl Lighting {
         if f.sensor_missing {
             let on = now % SENSOR_WARN_PERIOD_MS < SENSOR_WARN_PERIOD_MS / 2;
             out[LOGO_ZONE] = if on {
-                scaled(Rgb::new(255, 0, 0), flash_b)
+                px(Rgb::new(255, 0, 0), flash_b)
             } else {
                 OFF
             };
         }
         if let Some((c, _)) = self.dpi {
-            out[WHEEL_ZONE] = scaled(c, flash_b);
+            out[WHEEL_ZONE] = px(c, flash_b);
         }
         if f.idle_level != 255 {
-            out = out.map(|c| scaled(c, f.idle_level));
+            out = out.map(|c| c.dim(f.idle_level));
         }
-        out
+        out.map(Px::level)
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use crate::is31fl3206::scale;
     use super::*;
 
     fn frame() -> Frame {

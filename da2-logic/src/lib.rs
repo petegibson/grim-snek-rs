@@ -9,6 +9,7 @@ pub mod buttons;
 pub mod ctl;
 pub mod debounce;
 pub mod detent;
+pub mod dither;
 pub mod dpi;
 pub mod hid;
 pub mod health;

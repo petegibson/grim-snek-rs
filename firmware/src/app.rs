@@ -402,10 +402,10 @@ fn main() -> ! {
             None => {}
         }
         let sensor_missing = sensor_script.is_none() || !sensor_health.is_up();
-        if let Some(colours) = mouse.leds(&mut ctl.ctl, ms, sensor_missing) {
+        if let Some(out) = mouse.leds(&mut ctl.ctl, ms, sensor_missing) {
             if !led_health.is_up() {
                 mouse.leds_lost();
-            } else if leds.set_zone_colours(&colours).is_err() {
+            } else if leds.set_outputs(&out).is_err() {
                 defmt::warn!("LED driver write failed");
                 bump(&mut ctl.ctl.diag.led_errors);
                 led_health.failed(ms);

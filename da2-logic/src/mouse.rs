@@ -16,11 +16,11 @@
 use crate::buttons::{self, Function, NUM_INPUTS};
 use crate::ctl::{Command, Ctl, Pending, EVENT_LEN};
 use crate::debounce::DebounceBank;
-use crate::dpi::Rgb;
 use crate::hid::{MouseReport, REPORT_LEN};
 use crate::idle::Idle;
 use crate::input::InputConfig;
-use crate::lighting::{Frame, Lighting, NUM_ZONES};
+use crate::dither::{Dither, Outputs, DITHER_MS};
+use crate::lighting::{Frame, Levels, Lighting, NUM_ZONES};
 use crate::macro_rec::Macro;
 use crate::motion::MotionAccumulator;
 use crate::orient::{self, Orientation, Scale};
@@ -81,7 +81,9 @@ pub struct Mouse {
     wake_counts: u32,
     idle: Idle,
     lighting: Lighting,
-    shown: Option<[Rgb; NUM_ZONES]>,
+    levels: Levels,
+    dither: Dither,
+    shown: Option<Outputs>,
     macro_rec: Macro,
     record_held: bool,
     motion: MotionAccumulator,
@@ -117,6 +119,8 @@ impl Mouse {
             wake_counts: 0,
             idle: Idle::new(now),
             lighting: Lighting::new(),
+            levels: [[0; 3]; NUM_ZONES],
+            dither: Dither::new(),
             shown: None,
             macro_rec: Macro::new(),
             record_held: false,
@@ -262,12 +266,25 @@ impl Mouse {
         }
     }
 
-    /// LED colours to write, on frame ticks when they changed. Call
-    /// [`Mouse::leds_lost`] if the write fails.
-    pub fn leds(&mut self, ctl: &mut Ctl, now: u32, sensor_missing: bool) -> Option<[Rgb; NUM_ZONES]> {
-        if !now.is_multiple_of(LED_FRAME_MS) {
+    /// LED driver registers to write, when they changed: the lighting is
+    /// computed every [`LED_FRAME_MS`] and dithered every [`DITHER_MS`]
+    /// (`crate::dither`). Call [`Mouse::leds_lost`] if the write fails.
+    pub fn leds(&mut self, ctl: &mut Ctl, now: u32, sensor_missing: bool) -> Option<Outputs> {
+        if now.is_multiple_of(LED_FRAME_MS) {
+            self.levels = self.render_leds(ctl, now, sensor_missing);
+        }
+        if !now.is_multiple_of(DITHER_MS) {
             return None;
         }
+        let out = self.dither.frame(&self.levels);
+        if self.shown == Some(out) {
+            return None;
+        }
+        self.shown = Some(out);
+        Some(out)
+    }
+
+    fn render_leds(&mut self, ctl: &mut Ctl, now: u32, sensor_missing: bool) -> Levels {
         let idle_level = self.idle.level(now, &ctl.settings.idle);
         let p = ctl.settings.profile();
         let frame = Frame {
@@ -280,13 +297,9 @@ impl Mouse {
             sensor_missing,
             idle_level,
         };
-        let colours = self.lighting.render(now, &frame);
+        let levels = self.lighting.render_levels(now, &frame);
         ctl.host_led = self.lighting.host();
-        if self.shown == Some(colours) {
-            return None;
-        }
-        self.shown = Some(colours);
-        Some(colours)
+        levels
     }
 
     /// The LED driver lost what it showed (write failed, restarted): send
@@ -479,6 +492,7 @@ impl Mouse {
 
 #[cfg(test)]
 mod tests {
+    use crate::dpi::Rgb;
     use super::*;
     use crate::ctl::event;
 
@@ -691,11 +705,25 @@ mod tests {
         let mut t = T::new();
         t.run(19, 0, (0, 0), UP);
         assert_eq!(t.now, 19);
-        assert!(t.m.leds(&mut t.ctl, 19, false).is_none()); // not a frame tick
+        assert!(t.m.leds(&mut t.ctl, 19, false).is_none()); // not a dither tick
         assert!(t.m.leds(&mut t.ctl, 20, false).is_some());
-        assert!(t.m.leds(&mut t.ctl, 40, false).is_none()); // unchanged
+        assert!(t.m.leds(&mut t.ctl, 22, false).is_none()); // unchanged
+        assert!(t.m.leds(&mut t.ctl, 40, false).is_none());
         t.m.leds_lost();
         assert!(t.m.leds(&mut t.ctl, 60, false).is_some());
+    }
+
+    #[test]
+    fn dim_leds_dither_between_frames() {
+        let mut t = T::new();
+        t.run(19, 0, (0, 0), UP);
+        // Brightness 3 of green 0xA0: 1.88 PWM steps, between 2 × 11/12 and 2.
+        let p = &mut t.ctl.settings.profiles[0];
+        p.colour = Rgb::new(0, 0xA0, 0);
+        p.lighting = crate::lighting::ProfileLighting::uniform(p.colour);
+        p.brightness = 3;
+        let writes = (20..60).step_by(2).filter(|&ms| t.m.leds(&mut t.ctl, ms, false).is_some()).count();
+        assert!(writes >= 10, "{writes} writes");
     }
 
     #[test]
