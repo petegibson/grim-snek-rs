@@ -121,29 +121,49 @@ impl Idle {
         }
     }
 
-    /// LED brightness factor at `now`: 255 while active, fading to the idle
-    /// brightness over [`FADE_MS`] after `timeout_s` seconds without
-    /// activity.
-    pub fn level(&mut self, now: u32, cfg: &IdleConfig) -> u8 {
+    /// LED brightness factor at `now` (65535 = full): full while active,
+    /// fading to the idle brightness over [`FADE_MS`] after `timeout_s`
+    /// seconds without activity. The fade is even in the square root of
+    /// the light (gamma 2), so it does not rush through the dim end.
+    pub fn level(&mut self, now: u32, cfg: &IdleConfig) -> u16 {
+        const FULL: u16 = u16::MAX;
         if cfg.timeout_s == 0 {
             self.asleep = false;
-            return 255;
+            return FULL;
         }
-        let low = u32::from(cfg.brightness);
+        let low = u16::from(cfg.brightness) * 257;
         if self.asleep {
-            return cfg.brightness;
+            return low;
         }
         let timeout = u32::from(cfg.timeout_s) * 1000;
         let idle = now.wrapping_sub(self.last_active);
         if idle < timeout {
-            255
+            FULL
         } else if idle - timeout < FADE_MS {
-            (255 - (idle - timeout) * (255 - low) / FADE_MS) as u8
+            // s = sqrt(level × 65535), from full down to the idle level.
+            let hi = u64::from(FULL);
+            let lo = u64::from(isqrt(u32::from(low) * u32::from(FULL)));
+            let s = hi - (hi - lo) * u64::from(idle - timeout) / u64::from(FADE_MS);
+            (s * s / hi) as u16
         } else {
             self.asleep = true;
-            cfg.brightness
+            low
         }
     }
+}
+
+/// Integer square root.
+pub fn isqrt(n: u32) -> u32 {
+    let (mut lo, mut hi) = (0u32, 65536u32);
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2;
+        if u64::from(mid) * u64::from(mid) <= u64::from(n) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
 }
 
 #[cfg(test)]
@@ -172,14 +192,35 @@ mod tests {
     #[test]
     fn fades_after_timeout_and_buttons_wake_immediately() {
         let mut i = Idle::new(0);
-        assert_eq!(i.level(9_999, &cfg(10)), 255);
-        assert_eq!(i.level(10_000, &cfg(10)), 255);
-        assert_eq!(i.level(10_000 + FADE_MS / 2, &cfg(10)), 128);
+        assert_eq!(i.level(9_999, &cfg(10)), 65535);
+        assert_eq!(i.level(10_000, &cfg(10)), 65535);
+        // Half way in square-root terms: a quarter of the light.
+        assert_eq!(i.level(10_000 + FADE_MS / 2, &cfg(10)), 16384);
         assert_eq!(i.level(10_000 + FADE_MS, &cfg(10)), 0);
         // Stays dark even after the clock wraps.
         assert_eq!(i.level(5, &cfg(10)), 0);
         i.activity(20_000);
-        assert_eq!(i.level(20_000, &cfg(10)), 255);
+        assert_eq!(i.level(20_000, &cfg(10)), 65535);
+    }
+
+    #[test]
+    fn fade_steps_are_small_at_the_dim_end() {
+        let mut i = Idle::new(0);
+        let c = IdleConfig {
+            timeout_s: 1,
+            wake_mm: 5,
+            brightness: 2,
+        };
+        let mut prev = i.level(1000, &c);
+        for ms in (1002..1000 + FADE_MS).step_by(2) {
+            let l = i.level(ms, &c);
+            assert!(l <= prev);
+            // Near the end, at most 3% less light per 2 ms.
+            if l < 10 * 257 {
+                assert!(u32::from(prev - l) * 100 <= u32::from(prev) * 3, "{ms}: {prev} -> {l}");
+            }
+            prev = l;
+        }
     }
 
     #[test]
@@ -190,15 +231,16 @@ mod tests {
             wake_mm: 5,
             brightness: 55,
         };
-        assert_eq!(i.level(10_000 + FADE_MS / 2, &c), 155);
-        assert_eq!(i.level(10_000 + FADE_MS, &c), 55);
-        assert_eq!(i.level(99_000, &c), 55);
+        let mid = i.level(10_000 + FADE_MS / 2, &c);
+        assert!((35_000..35_300).contains(&mid), "{mid}");
+        assert_eq!(i.level(10_000 + FADE_MS, &c), 55 * 257);
+        assert_eq!(i.level(99_000, &c), 55 * 257);
     }
 
     #[test]
     fn zero_timeout_never_fades() {
         let mut i = Idle::new(0);
-        assert_eq!(i.level(u32::MAX / 2, &cfg(0)), 255);
+        assert_eq!(i.level(u32::MAX / 2, &cfg(0)), 65535);
     }
 
     #[test]
@@ -229,7 +271,7 @@ mod tests {
         for t in 0..100u32 {
             i.motion(100_000 + t, 4, 0, 314);
         }
-        assert_eq!(i.level(100_100, &cfg(10)), 255);
+        assert_eq!(i.level(100_100, &cfg(10)), 65535);
     }
 
     #[test]
@@ -246,6 +288,6 @@ mod tests {
         let mut i = Idle::new(0);
         assert_eq!(i.level(20_000, &cfg(10)), 0);
         i.motion(20_001, 0, 1, 0);
-        assert_eq!(i.level(20_001, &cfg(10)), 255);
+        assert_eq!(i.level(20_001, &cfg(10)), 65535);
     }
 }

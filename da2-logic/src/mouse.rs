@@ -20,15 +20,12 @@ use crate::hid::{MouseReport, REPORT_LEN};
 use crate::idle::Idle;
 use crate::input::InputConfig;
 use crate::dither::{Dither, Outputs, DITHER_MS};
-use crate::lighting::{Frame, Levels, Lighting, NUM_ZONES};
+use crate::lighting::{Frame, Levels, Lighting};
 use crate::macro_rec::Macro;
 use crate::motion::MotionAccumulator;
 use crate::orient::{self, Orientation, Scale};
 use crate::settings::Settings;
 
-/// LED frame period (ms): effects animate at 50 Hz; the LED driver is only
-/// written when a colour changes.
-pub const LED_FRAME_MS: u32 = 20;
 /// A settings change is saved no sooner than this after it (ms), so a burst
 /// of DPI clicks costs one flash write.
 pub const SAVE_DELAY_MS: u32 = 2000;
@@ -81,7 +78,6 @@ pub struct Mouse {
     wake_counts: u32,
     idle: Idle,
     lighting: Lighting,
-    levels: Levels,
     dither: Dither,
     shown: Option<Outputs>,
     macro_rec: Macro,
@@ -119,7 +115,6 @@ impl Mouse {
             wake_counts: 0,
             idle: Idle::new(now),
             lighting: Lighting::new(),
-            levels: [[0; 3]; NUM_ZONES],
             dither: Dither::new(),
             shown: None,
             macro_rec: Macro::new(),
@@ -267,16 +262,14 @@ impl Mouse {
     }
 
     /// LED driver registers to write, when they changed: the lighting is
-    /// computed every [`LED_FRAME_MS`] and dithered every [`DITHER_MS`]
-    /// (`crate::dither`). Call [`Mouse::leds_lost`] if the write fails.
+    /// computed and dithered every [`DITHER_MS`] (`crate::dither`), so
+    /// fades move in small steps. Call [`Mouse::leds_lost`] if the write fails.
     pub fn leds(&mut self, ctl: &mut Ctl, now: u32, sensor_missing: bool) -> Option<Outputs> {
-        if now.is_multiple_of(LED_FRAME_MS) {
-            self.levels = self.render_leds(ctl, now, sensor_missing);
-        }
         if !now.is_multiple_of(DITHER_MS) {
             return None;
         }
-        let out = self.dither.frame(&self.levels);
+        let levels = self.render_leds(ctl, now, sensor_missing);
+        let out = self.dither.frame(&levels);
         if self.shown == Some(out) {
             return None;
         }

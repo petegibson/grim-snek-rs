@@ -203,8 +203,8 @@ pub struct Frame {
     pub suspended: bool,
     /// The sensor is not running for lack of its power-up script.
     pub sensor_missing: bool,
-    /// Idle fade factor (`crate::idle::Idle::level`), 255 = awake.
-    pub idle_level: u8,
+    /// Idle fade factor (`crate::idle::Idle::level`), 65535 = awake.
+    pub idle_level: u16,
 }
 
 #[derive(Default)]
@@ -224,13 +224,20 @@ pub fn dpi_colour(stage: u8, count: u8) -> Rgb {
     Rgb::new(t, t, 255)
 }
 
-/// Triangle wave 0..=255 over `period` ms.
-fn triangle(now: u32, period: u32) -> u8 {
+/// Triangle wave 0..=65535 over `period` ms.
+fn triangle(now: u32, period: u32) -> u16 {
     let period = period.max(2);
     let half = period / 2;
     let p = now % period;
     let v = if p < half { p } else { period - p };
-    (v.min(half) * 255 / half) as u8
+    (u64::from(v.min(half)) * 65535 / u64::from(half)) as u16
+}
+
+/// A pulse over `period` ms, 0..=65535: the triangle wave squared (gamma
+/// 2), so it lingers at the dim end instead of stepping through it.
+fn pulse(now: u32, period: u32) -> u16 {
+    let t = u32::from(triangle(now, period));
+    (t * t / 65535) as u16
 }
 
 /// LED outputs, red, green, blue per zone, at 16 bits (65535 = full
@@ -260,11 +267,11 @@ const fn px(c: Rgb, b: u8) -> Px {
 }
 
 impl Px {
-    /// Further dimmed by `b` (255 = unchanged).
-    fn dim(self, b: u8) -> Px {
+    /// Further dimmed by `b` (65535 = unchanged).
+    fn dim(self, b: u16) -> Px {
         Px {
             c: self.c,
-            g: ((u32::from(self.g) * u32::from(b) + 127) / 255) as u16,
+            g: ((u32::from(self.g) * u32::from(b) + 32767) / 65535) as u16,
         }
     }
 
@@ -318,7 +325,7 @@ fn animate(
             Effect::Solid => px(zones[i], brightness),
             Effect::Blink if p < period / 2 => px(zones[i], brightness),
             Effect::Blink => DARK,
-            Effect::Breathe => px(zones[i], brightness).dim(triangle(p, period)),
+            Effect::Breathe => px(zones[i], brightness).dim(pulse(p, period)),
             Effect::Spectrum => px(hue(p * 1536 / period), brightness),
             Effect::Fade => {
                 let x = p * NUM_ZONES as u32 * 256 / period;
@@ -391,11 +398,11 @@ impl Lighting {
 
         let mut out = match f.macro_state {
             MacroState::Recording => {
-                [px(Rgb::new(255, 0, 0), RECORD_PEAK).dim(triangle(now, RECORD_PERIOD_MS)); NUM_ZONES]
+                [px(Rgb::new(255, 0, 0), RECORD_PEAK).dim(pulse(now, RECORD_PERIOD_MS)); NUM_ZONES]
             }
             MacroState::Playing => {
                 let span = u32::from(PLAY_PEAK - PLAY_LOW) * 257;
-                let g = u32::from(PLAY_LOW) * 257 + u32::from(triangle(now, PLAY_PERIOD_MS)) * span / 255;
+                let g = u32::from(PLAY_LOW) * 257 + u32::from(pulse(now, PLAY_PERIOD_MS)) * span / 65535;
                 [Px {
                     c: Rgb::new(0, 255, 0),
                     g: g as u16,
@@ -432,7 +439,7 @@ impl Lighting {
         if let Some((c, _)) = self.dpi {
             out[WHEEL_ZONE] = px(c, flash_b);
         }
-        if f.idle_level != 255 {
+        if f.idle_level != u16::MAX {
             out = out.map(|c| c.dim(f.idle_level));
         }
         out.map(Px::level)
@@ -453,7 +460,7 @@ mod tests {
             macro_state: MacroState::Empty,
             suspended: false,
             sensor_missing: false,
-            idle_level: 255,
+            idle_level: u16::MAX,
         }
     }
 
@@ -633,7 +640,7 @@ mod tests {
         let mut f = frame();
         f.idle_level = 0;
         assert_eq!(l.render(0, &f), [Rgb::new(0, 0, 0); 3]);
-        f.idle_level = 128;
+        f.idle_level = 128 * 257;
         assert_eq!(l.render(0, &f), [Rgb::new(0, scale(255, 128), 0); 3]);
     }
 
