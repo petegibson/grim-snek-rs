@@ -26,7 +26,9 @@ area for its own data or ignore it.
 Every erase takes about 100 ms, a 32 KiB sector or a 256-byte page alike,
 so a mass erase skips blocks that are already blank (normally the whole
 paged last sector) and asks the host to wait for the worst case (about
-6 s, then dfu-util's 5 s transfer timeout).
+6 s, then dfu-util's 5 s transfer timeout). Verified on the mouse: `dfu-util -s
+0x8000:mass-erase:force:leave -D …` reinstalls the app and leaves the
+sensor script and settings in place.
 
 ## Boot sequence
 
