@@ -82,7 +82,8 @@ Target defaults: 800 / 1600 / 3200 / 6400 CPI DPI stages, 1000 Hz report rate.
 - Poll Motion_Burst every 1 ms (or on the sensor's motion interrupt if one is
   found — no MOTION pin was identified; P0_10 is a spare input [verify]).
 - Accumulate ΔX/ΔY between USB reports; clamp to the HID report range.
-- Axis orientation / sign [verify] on hardware.
+- Axis orientation / sign: none needed on the DeathAdder V2; settable
+  (swap, invert, rotation) for other boards (`host-protocol.md`).
 
 ## Register facts and sources (cross-check, implementation phase)
 

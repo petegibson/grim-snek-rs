@@ -5,15 +5,20 @@ NXP LPC51U68, PixArt PAW3399 sensor, IS31FL3206 RGB LED driver. Not affiliated
 with or endorsed by Razer.
 
 - Plain USB HID mouse plus a vendor control interface; no driver needed.
-- 3 on-board profiles with colour, brightness, up to 5 DPI stages and button
-  mapping; stored in flash.
+- 3 on-board profiles with lighting (per-LED colours, solid / blink /
+  breathe / spectrum), up to 5 DPI stages with optional separate Y CPI, a
+  hold-for-DPI-shift button and button mapping; stored in flash.
+- Report rate, button debounce, sensor rotation/orientation and the
+  DPI/profile indicators are settings too.
 - Macro record/playback, host-controlled LEDs, optional LED idle timeout
   (fade to off or a dim glow; ignores desk vibration).
 - Scroll wheel decoder that learns the encoder's detent positions
   (configurable for other encoders).
 - USB DFU bootloader: firmware updates with `dfu-util`, with button-chord
   recovery into DFU or the NXP ROM's USB drive.
-- `tools/da2ctl.py` to configure it all from Linux.
+- `tools/da2ctl.py` to configure it all from Linux; the protocol is
+  documented and self-describing (capabilities and change events) so
+  other configuration tools are easy to write.
 
 **Status:** runs on the author's mouse. Opening the case is needed once, to
 install the bootloader. You can lose the stock firmware if you skip the backup.

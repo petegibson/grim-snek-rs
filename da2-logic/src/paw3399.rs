@@ -307,11 +307,18 @@ impl<SPI: SpiDevice, D: DelayNs> Paw3399<SPI, D> {
 
     /// Sets X and Y resolution (CPI / 50, latched). VERIFY: open-questions #15.
     pub fn set_cpi(&mut self, cpi: u16) -> Result<(), Error<SPI::Error>> {
-        let [lo, hi] = cpi_to_reg(cpi).to_le_bytes();
-        self.write_reg(reg::RESOLUTION_X_LOW, lo)?;
-        self.write_reg(reg::RESOLUTION_X_HIGH, hi)?;
-        self.write_reg(reg::RESOLUTION_Y_LOW, lo)?;
-        self.write_reg(reg::RESOLUTION_Y_HIGH, hi)?;
+        self.set_cpi_xy(cpi, cpi)
+    }
+
+    /// Sets separate X and Y resolutions. The axes are the sensor's own
+    /// (before any orientation swap).
+    pub fn set_cpi_xy(&mut self, x: u16, y: u16) -> Result<(), Error<SPI::Error>> {
+        let [xl, xh] = cpi_to_reg(x).to_le_bytes();
+        let [yl, yh] = cpi_to_reg(y).to_le_bytes();
+        self.write_reg(reg::RESOLUTION_X_LOW, xl)?;
+        self.write_reg(reg::RESOLUTION_X_HIGH, xh)?;
+        self.write_reg(reg::RESOLUTION_Y_LOW, yl)?;
+        self.write_reg(reg::RESOLUTION_Y_HIGH, yh)?;
         self.write_reg(reg::SET_RESOLUTION, 0x01)
     }
 }
@@ -486,6 +493,22 @@ mod tests {
         assert_eq!(cpi_to_reg(0), 1); // clamped to 50 CPI
         assert_eq!(cpi_to_reg(26_000), 400); // clamped to the PAW3399 maximum
         assert_eq!(cpi_to_reg(825), 16); // rounds down to a 50 CPI step
+    }
+
+    #[test]
+    fn set_cpi_xy_writes_separate_axes() {
+        let mut s = sensor();
+        s.set_cpi_xy(800, 20_000).unwrap();
+        assert_eq!(
+            s.spi.events,
+            [
+                SpiEvent::Write(0x48, 16),
+                SpiEvent::Write(0x49, 0),
+                SpiEvent::Write(0x4A, 0x90),
+                SpiEvent::Write(0x4B, 0x01),
+                SpiEvent::Write(0x47, 0x01),
+            ]
+        );
     }
 
     #[test]

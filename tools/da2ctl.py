@@ -8,6 +8,15 @@ Examples:
   da2ctl.py select 2                       # switch to profile 2 (1-based)
   da2ctl.py profile 1 --colour 00ff80 --brightness 40 --cpi 800,1600,3200
   da2ctl.py profile 3 --button back=macro-record --button forward=macro-toggle
+  da2ctl.py profile 1 --button forward=dpi-shift --shift-cpi 400   # hold for 400 CPI
+  da2ctl.py profile 1 --zones ff0000 00ff00 0000ff --effect breathe --period 3000
+  da2ctl.py profile 2 --effect spectrum --period 8000
+  da2ctl.py profile 1 --y-cpi 400,1600,0,0   # per-stage Y CPI (0 = same as X)
+  da2ctl.py indicators --dpi off | --dpi-ms 800 | --profile-blink off
+  da2ctl.py sensor --rotate -10 | --swap-xy yes --invert-x yes
+  da2ctl.py input --rate 500 --press 4 --release 6
+  da2ctl.py watch                          # print change notifications
+  da2ctl.py caps                           # capabilities report
   da2ctl.py led ff0000 --effect blink --period 500 --timeout 10
   da2ctl.py led ff0000 00ff00 0000ff       # bottom, logo, wheel
   da2ctl.py led release                    # hand the LEDs back to the firmware
@@ -33,6 +42,14 @@ VID, PID = 0x1209, 0x0001
 VENDOR_PAGE = bytes([0x06, 0x00, 0xFF])
 
 ID_INFO, ID_STATE, ID_COMMAND, ID_PROFILE, ID_LED = 0x01, 0x02, 0x03, 0x10, 0x20
+ID_CAPS, CAPS_LEN, ID_EVENT, EVENT_LEN = 0x04, 36, 0x05, 5
+ID_PROFILE_EXT, PROFILE_EXT_LEN = 0x18, 25
+ID_INDICATORS, INDICATORS_LEN = 0x22, 4
+ID_SENSOR, SENSOR_LEN = 0x32, 3
+ID_INPUT, INPUT_LEN = 0x33, 4
+RATES = {1000: 1, 500: 2, 250: 4, 125: 8}
+FEATURES = ["profiles", "profile-ext", "host-led", "led-idle", "indicators", "wheel-log",
+            "wheel-config", "sensor", "input", "sensor-init", "events", "xy-cpi", "macros"]
 LEN = {ID_INFO: 7, ID_STATE: 3, ID_COMMAND: 1, ID_LED: 15}
 PROFILE_LEN = 24
 NUM_PROFILES = 3
@@ -41,11 +58,12 @@ MAX_STAGES = 5
 INPUTS = ["left", "right", "middle", "back", "forward", "dpi-up", "dpi-down", "profile"]
 FUNCTIONS = {
     "none": 0x00, "left": 1, "right": 2, "middle": 3, "back": 4, "forward": 5,
-    "dpi-up": 0x10, "dpi-down": 0x11, "profile": 0x12,
+    "dpi-up": 0x10, "dpi-down": 0x11, "profile": 0x12, "dpi-shift": 0x13,
     "macro-record": 0x20, "macro-toggle": 0x21,
 }
 FUNCTION_NAMES = {v: k for k, v in FUNCTIONS.items()}
-EFFECTS = {"solid": 0, "blink": 1, "breathe": 2}
+EFFECTS = {"solid": 0, "blink": 1, "breathe": 2, "spectrum": 3}
+EFFECT_NAMES = {v: k for k, v in EFFECTS.items()}
 MACRO_STATES = ["empty", "recording", "playing", "paused"]
 ID_WHEEL, WHEEL_LEN, WHEEL_PER_REPORT = 0x30, 50, 8
 ID_WHEEL_CONFIG, WHEEL_CONFIG_LEN = 0x31, 4
@@ -163,15 +181,70 @@ def profile_index(s):
     return n - 1
 
 
-def show_profile(i, p, active):
+def show_profile(i, p, active, ext=None):
     count, stage = p[4], p[5]
     cpi = struct.unpack("<5H", p[6:16])[:count]
-    stages = ", ".join(f"[{c}]" if n == stage else str(c) for n, c in enumerate(cpi))
+    cpi_y = struct.unpack("<5H", ext[15:25])[:count] if ext else [0] * count
+    def fmt(x, y):
+        return str(x) if y == 0 else f"{x}x{y}"
+    stages = ", ".join(f"[{fmt(c, y)}]" if n == stage else fmt(c, y)
+                       for n, (c, y) in enumerate(zip(cpi, cpi_y)))
     mark = " (active)" if active else ""
     print(f"profile {i + 1}{mark}: colour {p[0:3].hex()} brightness {p[3]}")
     print(f"  cpi: {stages}")
     buttons = (f"{INPUTS[n]}={FUNCTION_NAMES.get(code, hex(code))}" for n, code in enumerate(p[16:24]))
     print("  buttons: " + " ".join(buttons))
+    if ext:
+        zones = " ".join(ext[1 + 3 * z:4 + 3 * z].hex() for z in range(3)) if ext[0] & 1 else "profile colour"
+        effect = EFFECT_NAMES.get(ext[10], hex(ext[10]))
+        period = struct.unpack_from("<H", ext, 11)[0]
+        shift = struct.unpack_from("<H", ext, 13)[0]
+        print(f"  lighting: {zones}, {effect}" + (f" {period} ms" if ext[10] else "") + f"; dpi shift {shift}")
+
+
+def show_indicators(r):
+    dpi, ms, blink = r[0], struct.unpack_from("<H", r, 1)[0], r[3]
+    print(f"indicators: dpi {'on, ' + str(ms) + ' ms' if dpi else 'off'}, profile blink {'on' if blink else 'off'}")
+
+
+def show_sensor_cfg(r):
+    flags, rot = r[0], struct.unpack_from("<h", r, 1)[0]
+    names = [n for b, n in [(1, "swap-xy"), (2, "invert-x"), (4, "invert-y")] if flags & b]
+    print(f"sensor: orientation {', '.join(names) or 'normal'}, rotation {rot} degrees")
+
+
+def show_input(r):
+    rate = {v: k for k, v in RATES.items()}.get(r[0], f"{r[0]} ms")
+    print(f"input: {rate} Hz reports; debounce: optical lockout {r[1]} ms, "
+          f"press {r[2]} ms, release {r[3]} ms")
+
+
+def show_caps(c):
+    feats = struct.unpack_from("<I", c, 1)[0]
+    print(f"protocol {c[0]}; features: " + " ".join(n for b, n in enumerate(FEATURES) if feats >> b & 1))
+    cmin, cmax, cstep = struct.unpack_from("<3H", c, 7)
+    effects = [n for v, n in EFFECT_NAMES.items() if c[14] >> v & 1]
+    rates = [str(r) for r, ms in RATES.items() if c[15] & ms]
+    rot = struct.unpack_from("<H", c, 17)[0]
+    print(f"profiles {c[5]}, stages {c[6]}, CPI {cmin}-{cmax} step {cstep}, LEDs {c[13]} "
+          f"({', '.join(effects)}), rates {'/'.join(rates)} Hz, debounce <= {c[16]} ms, rotation +-{rot}")
+    funcs = [FUNCTION_NAMES.get(f, hex(f)) for f in c[21:] if f != 0xFF]
+    print(f"{c[19]} inputs (input {c[20] + 1} is always profile); functions: {' '.join(funcs)}")
+
+
+def watch(dev):
+    print("waiting for events (Ctrl-C to stop)")
+    try:
+        while True:
+            r = os.read(dev.fd, 64)
+            if not r or r[0] != ID_EVENT:
+                continue
+            flags, active, stage, macro, shift = r[1:6]
+            why = "+".join(n for b, n in [(1, "state"), (2, "settings")] if flags & b)
+            print(f"{time.strftime('%H:%M:%S')} {why}: profile {active + 1}, stage {stage + 1}, "
+                  f"macro {MACRO_STATES[macro]}, dpi shift {'held' if shift else 'off'}", flush=True)
+    except KeyboardInterrupt:
+        print()
 
 
 def show_wheel(w):
@@ -280,6 +353,12 @@ def main():
     sp.add_argument("--stage", type=int, help="current DPI stage (1-based)")
     sp.add_argument("--button", action="append", default=[], metavar="INPUT=FUNCTION",
                     help=f"inputs: {', '.join(INPUTS)}; functions: {', '.join(FUNCTIONS)}")
+    sp.add_argument("--y-cpi", help="comma-separated Y CPI per stage, 0 = same as X")
+    sp.add_argument("--shift-cpi", type=int, help="CPI while a dpi-shift button is held")
+    sp.add_argument("--zones", nargs="+", metavar="RRGGBB",
+                    help="three colours (bottom logo wheel) instead of the profile colour, or 'off'")
+    sp.add_argument("--effect", choices=EFFECTS, help="lighting effect")
+    sp.add_argument("--period", type=int, help="effect period in ms (>= 100)")
     sp = sub.add_parser("led", help="set the LEDs from the host, or release them")
     sp.add_argument("colours", nargs="+", help="'release', one RRGGBB for all, or three (bottom logo wheel)")
     sp.add_argument("--effect", choices=EFFECTS, default="solid")
@@ -300,6 +379,22 @@ def main():
     sp.add_argument("--wake", type=int, help="mm of mouse movement that wakes the LEDs (0 = any motion; default 5)")
     sp.add_argument("--brightness", type=int,
                     help="idle brightness 0-255, scaling the normal LED output (0 = off; default 10)")
+    sp = sub.add_parser("indicators", help="show or change the DPI indicator and profile blink")
+    sp.add_argument("--dpi", choices=["on", "off"], help="show the DPI stage on the wheel LED")
+    sp.add_argument("--dpi-ms", type=int, help="how long the DPI stage shows (ms)")
+    sp.add_argument("--profile-blink", choices=["on", "off"], help="blink the colour on a profile switch")
+    sp = sub.add_parser("sensor", help="show or change the sensor orientation and rotation")
+    sp.add_argument("--swap-xy", choices=["yes", "no"])
+    sp.add_argument("--invert-x", choices=["yes", "no"])
+    sp.add_argument("--invert-y", choices=["yes", "no"])
+    sp.add_argument("--rotate", type=int, help="degrees, -180..180; positive turns pointer motion clockwise")
+    sp = sub.add_parser("input", help="show or change the report rate and button debounce")
+    sp.add_argument("--rate", type=int, choices=sorted(RATES), help="report rate in Hz")
+    sp.add_argument("--lockout", type=int, help="left/right (optical) lockout ms, 0-30")
+    sp.add_argument("--press", type=int, help="other buttons: press debounce ms, 1-30")
+    sp.add_argument("--release", type=int, help="other buttons: release debounce ms, 1-30")
+    sub.add_parser("caps", help="show the capabilities report")
+    sub.add_parser("watch", help="print change notifications from the mouse")
     sp = sub.add_parser("sensor-init", help="store, check or erase the sensor power-up script")
     sp.add_argument("action", choices=["status", "write", "erase"])
     sp.add_argument("file", nargs="?", help="script file for write (from `just backup` or the extractor)")
@@ -315,11 +410,16 @@ def main():
         active, stage, macro = dev.get(ID_STATE, LEN[ID_STATE])
         print(f"firmware {info[4]}.{info[5]}.{info[6]}, protocol {info[0]}, macro {MACRO_STATES[macro]}")
         for i in range(info[1]):
-            show_profile(i, dev.get(ID_PROFILE + i, PROFILE_LEN), i == active)
+            ext = dev.get(ID_PROFILE_EXT + i, PROFILE_EXT_LEN) if info[0] >= 5 else None
+            show_profile(i, dev.get(ID_PROFILE + i, PROFILE_LEN), i == active, ext)
         if info[0] >= 2:
             show_wheel(dev.get(ID_WHEEL_CONFIG, WHEEL_CONFIG_LEN))
         if info[0] >= 4:
             show_idle(dev.get(ID_LED_IDLE, LED_IDLE_LEN))
+        if info[0] >= 5:
+            show_indicators(dev.get(ID_INDICATORS, INDICATORS_LEN))
+            show_sensor_cfg(dev.get(ID_SENSOR, SENSOR_LEN))
+            show_input(dev.get(ID_INPUT, INPUT_LEN))
         if info[0] >= 3:
             show_sensor(dev)
     elif args.cmd == "select":
@@ -353,8 +453,35 @@ def main():
             changed = True
         if changed:
             dev.set(ID_PROFILE + args.profile, p)
+        wants_ext = any(v is not None for v in (args.y_cpi, args.shift_cpi, args.zones, args.effect, args.period))
+        new_fw = dev.get(ID_INFO, LEN[ID_INFO])[0] >= 5
+        if wants_ext and not new_fw:
+            sys.exit("lighting, dpi shift and Y CPI need firmware with protocol 5")
+        if new_fw:
+            e = bytearray(dev.get(ID_PROFILE_EXT + args.profile, PROFILE_EXT_LEN))
+            if args.zones == ["off"]:
+                e[0] = 0
+            elif args.zones:
+                if len(args.zones) != 3:
+                    sys.exit("give three --zones colours (bottom logo wheel) or 'off'")
+                e[0] = 1
+                e[1:10] = b"".join(colour(z) for z in args.zones)
+            if args.effect:
+                e[10] = EFFECTS[args.effect]
+            if args.period is not None:
+                e[11:13] = struct.pack("<H", args.period)
+            if args.shift_cpi is not None:
+                e[13:15] = struct.pack("<H", args.shift_cpi)
+            if args.y_cpi:
+                ys = [int(c) for c in args.y_cpi.split(",")]
+                if len(ys) > MAX_STAGES:
+                    sys.exit(f"at most {MAX_STAGES} Y CPI values")
+                e[15:25] = struct.pack("<5H", *(ys + [0] * (MAX_STAGES - len(ys))))
+            if wants_ext:
+                dev.set(ID_PROFILE_EXT + args.profile, e)
         active = dev.get(ID_STATE, LEN[ID_STATE])[0]
-        show_profile(args.profile, dev.get(ID_PROFILE + args.profile, PROFILE_LEN), args.profile == active)
+        ext = dev.get(ID_PROFILE_EXT + args.profile, PROFILE_EXT_LEN) if new_fw else None
+        show_profile(args.profile, dev.get(ID_PROFILE + args.profile, PROFILE_LEN), args.profile == active, ext)
     elif args.cmd == "led":
         if args.colours == ["release"]:
             dev.set(ID_LED, bytes(LEN[ID_LED]))
@@ -401,6 +528,47 @@ def main():
             dev.set(ID_LED_IDLE, new)
             print("changed (saved to flash after 2 s)")
         show_idle(dev.get(ID_LED_IDLE, LED_IDLE_LEN))
+    elif args.cmd in ("indicators", "sensor", "input", "caps", "watch"):
+        if dev.get(ID_INFO, LEN[ID_INFO])[0] < 5:
+            sys.exit(f"{args.cmd} needs firmware with protocol 5")
+        if args.cmd == "caps":
+            show_caps(dev.get(ID_CAPS, CAPS_LEN))
+        elif args.cmd == "watch":
+            watch(dev)
+        elif args.cmd == "indicators":
+            r = bytearray(dev.get(ID_INDICATORS, INDICATORS_LEN))
+            new = bytearray(r)
+            if args.dpi:
+                new[0] = int(args.dpi == "on")
+            if args.dpi_ms is not None:
+                new[1:3] = struct.pack("<H", args.dpi_ms)
+            if args.profile_blink:
+                new[3] = int(args.profile_blink == "on")
+            if new != r:
+                dev.set(ID_INDICATORS, new)
+            show_indicators(dev.get(ID_INDICATORS, INDICATORS_LEN))
+        elif args.cmd == "sensor":
+            r = bytearray(dev.get(ID_SENSOR, SENSOR_LEN))
+            new = bytearray(r)
+            for bit, val in [(1, args.swap_xy), (2, args.invert_x), (4, args.invert_y)]:
+                if val:
+                    new[0] = new[0] | bit if val == "yes" else new[0] & ~bit
+            if args.rotate is not None:
+                new[1:3] = struct.pack("<h", args.rotate)
+            if new != r:
+                dev.set(ID_SENSOR, new)
+            show_sensor_cfg(dev.get(ID_SENSOR, SENSOR_LEN))
+        else:
+            r = bytearray(dev.get(ID_INPUT, INPUT_LEN))
+            new = bytearray(r)
+            if args.rate:
+                new[0] = RATES[args.rate]
+            for i, val in [(1, args.lockout), (2, args.press), (3, args.release)]:
+                if val is not None:
+                    new[i] = val
+            if new != r:
+                dev.set(ID_INPUT, new)
+            show_input(dev.get(ID_INPUT, INPUT_LEN))
     elif args.cmd == "sensor-init":
         sensor_init(dev, args)
     elif args.cmd == "wheel-log":

@@ -2,11 +2,13 @@
 
 ## Behaviour on the mouse
 
-**Profiles.** Three profiles, each with its own LED colour and brightness,
-DPI stages (1–5) and button map. The underside profile button cycles
-1 → 2 → 3 and all LEDs blink the new profile's colour three times. The
-profile button always cycles profiles (it cannot be remapped), so a
-profile can never lock you in.
+**Profiles.** Three profiles, each with its own lighting (colour,
+brightness, optional per-LED colours and effect), DPI stages (1–5, each
+with optional separate Y CPI), DPI-shift CPI and button map. The
+underside profile button cycles 1 → 2 → 3 and all LEDs blink the new
+profile's colour three times (can be turned off). The profile button
+always cycles profiles (it cannot be remapped), so a profile can never
+lock you in.
 
 | Default | Colour | DPI stages | Buttons |
 |---|---|---|---|
@@ -16,7 +18,52 @@ profile can never lock you in.
 
 **DPI.** DPI up/down step through the profile's stages (no wrap). The
 wheel LED shows the new stage for 1.5 s: blue for the lowest stage, fading
-to white for the highest.
+to white for the highest. The indicator can be turned off or its duration
+changed (report `0x22`, `da2ctl.py indicators`).
+
+* **Separate X/Y CPI:** each stage can have its own Y CPI (0 = same as X).
+  With profile 1's default stages (800 / 1600 / 3200 / 6400), `da2ctl.py
+  profile 1 --y-cpi 400,1200` makes stage 1 800 × 400 (X × Y) and stage 2
+  1600 × 1200, and leaves stages 3 and 4 equal. X and Y are the
+  pointer's axes; with *swap X/Y* (below) the firmware writes them to the
+  swapped sensor registers. Rotation turns the motion after the CPI is
+  applied.
+* **DPI shift:** map a button to *dpi-shift* (`0x13`) and, while it is
+  held, both axes use the profile's shift CPI (default 400): `da2ctl.py
+  profile 1 --button forward=dpi-shift --shift-cpi 400`. Releasing it
+  returns to the current stage. It does not change the saved stage.
+
+**Lighting.** Each profile's LEDs show its colour at its brightness, or,
+with per-LED colours, one colour each for bottom, logo and wheel. An
+effect animates them: solid, blink (on for the first half of each
+period), breathe (fade up and down once per period) or spectrum (the whole
+colour wheel once per period; colours are ignored). Effect periods are at
+least 100 ms.
+
+```sh
+da2ctl.py profile 1 --zones ff0000 00ff00 0000ff --effect breathe --period 3000
+da2ctl.py profile 2 --effect spectrum --period 8000
+da2ctl.py profile 1 --zones off --effect solid  # back to the profile colour
+```
+
+**Sensor orientation and rotation.** A device-wide setting (report
+`0x32`, `da2ctl.py sensor`): swap X/Y, invert X, invert Y, applied in that
+order, then a rotation of −180 to 180 degrees. Positive rotation turns the
+pointer's motion clockwise on screen: if moving the mouse straight away
+from you sends the pointer up and to the left, rotate by a positive angle.
+Orientation is for porting to boards that mount the sensor differently;
+the default (none) is right for the DeathAdder V2. Rotation keeps the
+fractions between reports, so slow movement stays smooth.
+
+**Report rate and debounce.** A device-wide setting (report `0x33`,
+`da2ctl.py input`). Report rate 1000 (default), 500, 250 or 125 Hz: the
+firmware sends at most one mouse report per interval and accumulates
+motion in between, so nothing is lost. Debounce: the left and right
+buttons are optical and report at once, then ignore changes for the
+*lockout* (default 1 ms, 0–30). The other buttons are mechanical: a
+press must be stable for *press* ms (default 3) and a release for
+*release* ms (default 5), each 1–30. Raise them if a worn switch
+double-clicks; each ms adds that much latency.
 
 **Macro (profile 3).**
 * Hold the rear side button and click: left, right, middle and the side
@@ -49,7 +96,7 @@ rest are the rest states, and the transitions between two rests are the
 transitions per detent.
 
 **LED priority** (highest first): PC suspended (off) → profile blink →
-DPI flash (wheel only) → macro pulse → host colours → profile colour.
+DPI flash (wheel only) → macro pulse → host colours → profile lighting.
 After the idle timeout (below) the result is dimmed to the idle
 brightness.
 
@@ -71,8 +118,9 @@ da2ctl.py idle --timeout 0               # never fade (default)
 Activity is:
 
 * any button press or release, or a wheel step: wakes at once;
-* the host writing LED colours, a profile, the active profile/stage or the
-  idle setting (`0x20`, `0x10`–`0x12`, `0x02`, `0x21`), reload or
+* the host writing LED colours, a profile or profile extension, the
+  active profile/stage, the idle setting or the indicators (`0x20`,
+  `0x10`–`0x12`, `0x18`–`0x1A`, `0x02`, `0x21`, `0x22`), reload or
   defaults: wakes at once and restarts the timeout, so a status daemon
   that sets colours keeps the LEDs lit;
 * mouse movement, but only a deliberate one: the net movement within one
@@ -85,25 +133,50 @@ Macro playback is not activity: a looping macro's LEDs fade like any
 other. Only the LEDs sleep: pointer motion and clicks (including macro
 clicks) always reach the PC.
 
-**Saving.** Settings (all profiles, the active profile, each profile's
-current DPI stage, the wheel settings, the LED idle setting) are written to flash 2 s after the last change, only if
-they differ from what is saved. Storage is a ring of 32 × 256-byte pages
+**Saving.** Settings (all profiles with their extensions, the active
+profile, each profile's current DPI stage, and the wheel, LED idle,
+indicator, sensor and input settings) are written to flash 2 s after the
+last change, only if they differ from what is saved. Storage is a ring of 32 × 256-byte pages
 at `0x3E000–0x3FFFF` (last 8 KiB); each save writes the next page with a
 CRC and sequence number, so a power cut mid-write falls back to the
-previous save. Saves from before the wheel settings existed (page format
-1) or the LED idle setting (format 2) still load, with the defaults for
-the missing settings. App updates over DFU only erase the sectors the image
+previous save. Saves from older firmware still load, with defaults for
+what they lack: page format 1 has no wheel settings, format 2 no LED idle
+setting, format 3 no profile extensions, indicators, sensor or input
+settings (the profile lighting then follows the profile colour). App updates over DFU only erase the sectors the image
 covers and leave settings alone; a DFU mass erase resets them to defaults.
 
 ## USB
 
 The device is composite: interface 0 mouse (report protocol), interface 1
 DFU runtime, interface 2 **control**: HID, vendor usage page `0xFF00`,
-feature reports only (the interrupt IN endpoint the HID spec requires is
-never used). On Linux it appears as `/dev/hidrawN`; `tools/da2ctl.py`
-finds it by VID/PID and the vendor usage page.
+feature reports plus one input report, the event report `0x05`, on its
+interrupt IN endpoint (10 ms interval). On Linux it appears as
+`/dev/hidrawN`; `tools/da2ctl.py` finds it by VID/PID and the vendor
+usage page.
 
 Access without root needs a udev rule: `udev/70-grim-snek.rules`.
+
+## Writing a configuration tool
+
+1. Find the control interface: VID/PID `1209:0001` is the shared pid.codes
+   test ID, so also check the product string (`DeathAdder V2 (open
+   firmware)`) and that the report descriptor starts with usage page
+   `0xFF00` (`06 00 FF`).
+2. Read `0x01` info. Protocol version 5 or later has `0x04`
+   capabilities: build the UI from its feature bits and ranges instead of
+   hard-coding them, and leave out anything whose bit is clear.
+3. Read the settings you show. Write a whole report back with your
+   changes: keep any bytes you do not understand as you read them. A
+   rejected write (a stall, `EPIPE` on Linux) changes nothing.
+4. To stay in sync without polling, read input reports from the device
+   (a hidraw `read()`): an event report `0x05` arrives whenever the active
+   profile, DPI stage, macro state or DPI shift changes, or any setting
+   changes (by the mouse's buttons or another program). Re-read what you
+   show when its *settings* flag is set. Events are hints: only the
+   latest state matters, and one that was queued while nobody read the
+   interface may be stale.
+
+`da2ctl.py` is a complete example in plain Python.
 
 ## Feature reports
 
@@ -114,14 +187,20 @@ Indices are 0-based on the wire (`da2ctl.py` shows them 1-based).
 
 | ID | Bytes after ID | Access | Contents |
 |---|---|---|---|
-| `0x01` info | 7 | get | protocol version (4), profiles (3), max DPI stages (5), LEDs (3), firmware major, minor, patch |
+| `0x01` info | 7 | get | protocol version (5), profiles (3), max DPI stages (5), LEDs (3), firmware major, minor, patch |
 | `0x02` state | 3 | get/set | active profile, its DPI stage (set: `0xFF` = keep), macro state (get only: 0 empty, 1 recording, 2 playing, 3 paused) |
 | `0x03` command | 1 | set | 1 save now, 2 reload saved settings, 3 restore defaults |
+| `0x04` capabilities | 36 | get | features and ranges; see below. Added in protocol version 5. |
+| `0x05` event | 5 | get, input | see below; sent on the interrupt endpoint on changes, GET returns the current state with no flags. Added in protocol version 5. |
 | `0x10`–`0x12` profile 0–2 | 24 | get/set | see below |
+| `0x18`–`0x1A` profile 0–2 extension | 25 | get/set | lighting, DPI shift, Y CPI; see below. Writing `0x10`–`0x12` keeps the extension and vice versa. Added in protocol version 5. |
 | `0x20` LEDs | 15 | get/set | see below |
 | `0x21` LED idle | 4 | get/set | u16 idle timeout in s (0 = never, the default), wake distance in mm (0 = any motion; default 5), idle brightness 0–255 scaling the LED output (0 = off; default 10). Saved like the profiles. Added in protocol version 4. |
+| `0x22` indicators | 4 | get/set | DPI indicator (0/1, default 1), its duration (u16 ms, default 1500), profile blink (0/1, default 1). Added in protocol version 5. |
 | `0x30` wheel log | 50 | get | diagnostics: event count (0–8), events dropped since last read, then 8 × 6-byte events: u32 timestamp µs, flags (bits 0–1 raw encoder state A<<1\|B, bit 7 position is a learnt shifted detent), i8 wheel step sent. An event is logged for every pin change and every sample that sent a step. Reading removes the events. `da2ctl.py wheel-log` uses it. |
 | `0x31` wheel config | 4 | get/set | transitions per detent (2 or 4), detents per turn (0 = no learning), rest state (A<<1\|B, 0–3), invert (0/1). Saved like the profiles. Added in protocol version 2. |
+| `0x32` sensor | 3 | get/set | orientation flags (bit 0 swap X/Y, bit 1 invert X, bit 2 invert Y), i16 rotation in degrees (−180–180, positive = clockwise on screen). Default all 0. Added in protocol version 5. |
+| `0x33` input | 4 | get/set | report interval in ms (1, 2, 4 or 8 = 1000, 500, 250, 125 Hz; default 1), optical lockout ms (0–30, default 1), mechanical press ms (1–30, default 3), mechanical release ms (1–30, default 5). Added in protocol version 5. |
 | `0x40` sensor init | 36 | get/set | the sensor power-up script (`sensor.md`); see below. Added in protocol version 3. |
 
 **Profile** (24 bytes):
@@ -137,15 +216,50 @@ Indices are 0-based on the wire (`da2ctl.py` shows them 1-based).
 
 Button function codes: `0x00` none, `0x01`–`0x05` HID buttons 1–5 (left,
 right, middle, back, forward), `0x10` DPI up, `0x11` DPI down, `0x12`
-next profile, `0x20` macro record (hold), `0x21` macro pause/resume. The
-profile input (offset 23) must be `0x12`.
+next profile, `0x13` DPI shift (hold; protocol 5), `0x20` macro record
+(hold), `0x21` macro pause/resume. The profile input (offset 23) must be
+`0x12`.
+
+**Profile extension** (25 bytes):
+
+| Offset | Size | Field |
+|---|---|---|
+| 0 | 1 | flags: bit 0 = use the per-LED colours below instead of the profile colour |
+| 1 | 9 | R, G, B for bottom, logo, wheel |
+| 10 | 1 | effect: 0 solid, 1 blink, 2 breathe, 3 spectrum |
+| 11 | 2 | effect period, ms (100–65535) |
+| 13 | 2 | DPI-shift CPI (50–20000, steps of 50; default 400) |
+| 15 | 10 | 5 × u16 Y CPI per stage: 0 = same as X, otherwise like the CPI field; only the first *count* are checked |
+
+**Capabilities** (36 bytes):
+
+| Offset | Size | Field |
+|---|---|---|
+| 0 | 1 | protocol version |
+| 1 | 4 | feature bits: 0 profiles + state, 1 profile extension, 2 host LEDs, 3 LED idle, 4 indicators, 5 wheel log, 6 wheel config, 7 sensor orientation, 8 input timing, 9 sensor init, 10 event reports, 11 separate X/Y CPI, 12 macros |
+| 5 | 1 | profiles |
+| 6 | 1 | max DPI stages |
+| 7 | 6 | CPI minimum, maximum, step (u16 each) |
+| 13 | 1 | LEDs |
+| 14 | 1 | effects: bit *n* = effect code *n* supported |
+| 15 | 1 | report intervals: bit *n* = 2*ⁿ* ms supported |
+| 16 | 1 | max debounce, ms |
+| 17 | 2 | max rotation magnitude, degrees |
+| 19 | 1 | button inputs |
+| 20 | 1 | the input that is always the profile button |
+| 21 | 15 | supported button function codes, padded with `0xFF` |
+
+**Event** (5 bytes): why (bit 0 state changed: active profile, DPI stage,
+macro or DPI shift; bit 1 a setting changed), active profile, its DPI
+stage, macro state (as in `0x02`), DPI shift held (0/1). `da2ctl.py watch`
+prints them.
 
 **LEDs** (15 bytes):
 
 | Offset | Size | Field |
 |---|---|---|
 | 0 | 1 | mode: 0 = firmware controls the LEDs (release), 1 = host colours |
-| 1 | 1 | effect: 0 solid, 1 blink (on for the first half of each period), 2 breathe |
+| 1 | 1 | effect: 0 solid, 1 blink (on for the first half of each period), 2 breathe, 3 spectrum (protocol 5) |
 | 2 | 2 | effect period, ms |
 | 4 | 1 | timeout, s: return control to the firmware this long after the write (0 = never) |
 | 5 | 1 | brightness 0–255 |

@@ -3,31 +3,45 @@
 //!
 //! Every report starts with its report ID. GET_REPORT reads, SET_REPORT
 //! writes. A rejected SET (bad length or invalid values) changes nothing.
+//! Report 0x05 is also sent unprompted on the interrupt IN endpoint.
 //!
 //! | ID          | Len | Dir     | Contents |
 //! |-------------|-----|---------|----------|
 //! | 0x01 info   | 7   | get     | protocol version, profiles, max stages, LEDs, firmware version (3) |
 //! | 0x02 state  | 3   | get/set | active profile, its DPI stage, macro state (get only) |
 //! | 0x03 cmd    | 1   | set     | 1 = save now, 2 = reload saved, 3 = restore defaults |
+//! | 0x04 capabilities | 36 | get | features and ranges ([`capabilities`]) |
+//! | 0x05 event  | 5   | get, input | why (state / settings changed), active profile, stage, macro state, DPI shift held |
 //! | 0x10..=0x12 | 24  | get/set | profile 0..=2 (`settings::Profile::encode`) |
+//! | 0x18..=0x1A | 25  | get/set | profile 0..=2 extension (`settings::Profile::encode_ext`) |
 //! | 0x20 led    | 15  | get/set | mode, effect, period (u16), timeout s, brightness, 3 × RGB |
 //! | 0x21 led idle | 4 | get/set | idle timeout s (u16, 0 = never), wake distance mm, idle brightness (`crate::idle::IdleConfig`) |
+//! | 0x22 indicators | 4 | get/set | DPI indicator, its duration (u16 ms), profile blink (`crate::lighting::Indicators`) |
+//! | 0x32 sensor | 3   | get/set | orientation flags, rotation (i16 degrees) (`crate::orient::SensorConfig`) |
+//! | 0x33 input  | 4   | get/set | report interval ms, optical lockout, press and release debounce ms (`crate::input::InputConfig`) |
 //! | 0x30 wheel  | 50  | get     | drains up to 8 wheel encoder events (`crate::wheel_log`) |
 //! | 0x31 wheel config | 4 | get/set | transitions per detent, detents per turn, rest state, invert (`crate::detent::WheelConfig`) |
 //! | 0x40 sensor init | 36 | get/set | upload / erase the sensor power-up script (`crate::sensor_page`); get = status |
 
+use crate::buttons::{FUNCTION_CODES, NUM_INPUTS, PROFILE_INPUT};
 use crate::detent::{WheelConfig, CONFIG_LEN as WHEEL_CONFIG_LEN};
 use crate::dpi::Rgb;
 use crate::idle::{IdleConfig, CONFIG_LEN as IDLE_CONFIG_LEN};
-use crate::lighting::{Effect, HostLed, NUM_ZONES};
+use crate::input::{InputConfig, CONFIG_LEN as INPUT_CONFIG_LEN, MAX_DEBOUNCE_MS, POLL_INTERVALS};
+use crate::lighting::{Effect, HostLed, Indicators, EFFECTS_MASK, INDICATORS_LEN, NUM_ZONES};
 use crate::macro_rec::State as MacroState;
+use crate::orient::{SensorConfig, CONFIG_LEN as SENSOR_CONFIG_LEN, MAX_ROTATION};
+use crate::paw3399::{CPI_MAX, CPI_MIN, CPI_STEP};
 use crate::sensor_page::{MAX_BYTES as SENSOR_MAX_BYTES, MAX_PAIRS as SENSOR_MAX_PAIRS};
-use crate::settings::{crc32, Profile, Settings, MAX_STAGES, NUM_PROFILES, PROFILE_LEN};
+use crate::settings::{
+    crc32, Settings, MAX_STAGES, NUM_PROFILES, PROFILE_EXT_LEN, PROFILE_LEN,
+};
 use crate::wheel_log::{self, WheelLog};
 
 /// 2: added the wheel configuration report. 3: added the sensor init report.
-/// 4: added the LED idle report.
-pub const PROTOCOL_VERSION: u8 = 4;
+/// 4: added the LED idle report. 5: capabilities, events, profile
+/// extensions, indicators, sensor orientation, input timing.
+pub const PROTOCOL_VERSION: u8 = 5;
 /// Largest report including its ID byte.
 pub const MAX_REPORT: usize = 1 + wheel_log::REPORT_LEN;
 
@@ -35,9 +49,15 @@ pub mod id {
     pub const INFO: u8 = 0x01;
     pub const STATE: u8 = 0x02;
     pub const COMMAND: u8 = 0x03;
+    pub const CAPABILITIES: u8 = 0x04;
+    pub const EVENT: u8 = 0x05;
     pub const PROFILE: u8 = 0x10;
+    pub const PROFILE_EXT: u8 = 0x18;
     pub const LED: u8 = 0x20;
     pub const LED_IDLE: u8 = 0x21;
+    pub const INDICATORS: u8 = 0x22;
+    pub const SENSOR: u8 = 0x32;
+    pub const INPUT: u8 = 0x33;
     pub const WHEEL_LOG: u8 = 0x30;
     pub const WHEEL_CONFIG: u8 = 0x31;
     pub const SENSOR_INIT: u8 = 0x40;
@@ -50,6 +70,71 @@ const SENSOR_INIT_LEN: usize = 36;
 pub const SENSOR_CHUNK: usize = 32;
 const COMMAND_LEN: usize = 1;
 const LED_LEN: usize = 15;
+pub const CAPABILITIES_LEN: usize = 36;
+pub const EVENT_LEN: usize = 5;
+
+/// Feature bits of the capabilities report.
+pub mod feature {
+    pub const PROFILES: u32 = 1 << 0;
+    pub const PROFILE_EXT: u32 = 1 << 1;
+    pub const HOST_LED: u32 = 1 << 2;
+    pub const LED_IDLE: u32 = 1 << 3;
+    pub const INDICATORS: u32 = 1 << 4;
+    pub const WHEEL_LOG: u32 = 1 << 5;
+    pub const WHEEL_CONFIG: u32 = 1 << 6;
+    pub const SENSOR: u32 = 1 << 7;
+    pub const INPUT: u32 = 1 << 8;
+    pub const SENSOR_INIT: u32 = 1 << 9;
+    pub const EVENTS: u32 = 1 << 10;
+    pub const SEPARATE_XY_CPI: u32 = 1 << 11;
+    pub const MACROS: u32 = 1 << 12;
+    pub const ALL: u32 = (1 << 13) - 1;
+}
+
+/// Flags in byte 0 of the event report: why it was sent.
+pub mod event {
+    /// Active profile, DPI stage, macro state or DPI shift changed.
+    pub const STATE: u8 = 1 << 0;
+    /// A setting changed (on the mouse or by any host): re-read what you show.
+    pub const SETTINGS: u8 = 1 << 1;
+}
+
+/// Report 0x04 body:
+///
+/// | Offset | Size | Field |
+/// |---|---|---|
+/// | 0 | 1 | protocol version |
+/// | 1 | 4 | feature bits (u32, [`feature`]) |
+/// | 5 | 1 | profiles |
+/// | 6 | 1 | max DPI stages |
+/// | 7 | 6 | CPI min, max, step (u16 each) |
+/// | 13 | 1 | LED zones |
+/// | 14 | 1 | LED effects (bit per effect code) |
+/// | 15 | 1 | report intervals (bit n = 2^n ms) |
+/// | 16 | 1 | max debounce ms |
+/// | 17 | 2 | max rotation, degrees (u16) |
+/// | 19 | 1 | button inputs |
+/// | 20 | 1 | input that is always the profile button |
+/// | 21 | 15 | supported button function codes, padded with 0xFF |
+pub fn capabilities() -> [u8; CAPABILITIES_LEN] {
+    let mut b = [0xFFu8; CAPABILITIES_LEN];
+    b[0] = PROTOCOL_VERSION;
+    b[1..5].copy_from_slice(&feature::ALL.to_le_bytes());
+    b[5] = NUM_PROFILES as u8;
+    b[6] = MAX_STAGES as u8;
+    b[7..9].copy_from_slice(&CPI_MIN.to_le_bytes());
+    b[9..11].copy_from_slice(&CPI_MAX.to_le_bytes());
+    b[11..13].copy_from_slice(&CPI_STEP.to_le_bytes());
+    b[13] = NUM_ZONES as u8;
+    b[14] = EFFECTS_MASK;
+    b[15] = POLL_INTERVALS.iter().fold(0, |m, &i| m | i);
+    b[16] = MAX_DEBOUNCE_MS;
+    b[17..19].copy_from_slice(&(MAX_ROTATION as u16).to_le_bytes());
+    b[19] = NUM_INPUTS as u8;
+    b[20] = PROFILE_INPUT as u8;
+    b[21..21 + FUNCTION_CODES.len()].copy_from_slice(&FUNCTION_CODES);
+    b
+}
 
 /// Report descriptor: vendor page 0xFF00, feature reports only.
 #[rustfmt::skip]
@@ -66,10 +151,18 @@ pub const REPORT_DESCRIPTOR: &[u8] = &[
     0x85, id::PROFILE, 0x95, PROFILE_LEN as u8, 0x09, 0x10, 0xB1, 0x02,
     0x85, id::PROFILE + 1, 0x95, PROFILE_LEN as u8, 0x09, 0x11, 0xB1, 0x02,
     0x85, id::PROFILE + 2, 0x95, PROFILE_LEN as u8, 0x09, 0x12, 0xB1, 0x02,
+    0x85, id::CAPABILITIES, 0x95, CAPABILITIES_LEN as u8, 0x09, 0x04, 0xB1, 0x02,
+    0x85, id::EVENT, 0x95, EVENT_LEN as u8, 0x09, 0x05, 0x81, 0x02, // input
+    0x85, id::PROFILE_EXT, 0x95, PROFILE_EXT_LEN as u8, 0x09, 0x18, 0xB1, 0x02,
+    0x85, id::PROFILE_EXT + 1, 0x95, PROFILE_EXT_LEN as u8, 0x09, 0x19, 0xB1, 0x02,
+    0x85, id::PROFILE_EXT + 2, 0x95, PROFILE_EXT_LEN as u8, 0x09, 0x1A, 0xB1, 0x02,
     0x85, id::LED, 0x95, LED_LEN as u8, 0x09, 0x20, 0xB1, 0x02,
     0x85, id::LED_IDLE, 0x95, IDLE_CONFIG_LEN as u8, 0x09, 0x21, 0xB1, 0x02,
+    0x85, id::INDICATORS, 0x95, INDICATORS_LEN as u8, 0x09, 0x22, 0xB1, 0x02,
     0x85, id::WHEEL_LOG, 0x95, wheel_log::REPORT_LEN as u8, 0x09, 0x30, 0xB1, 0x02,
     0x85, id::WHEEL_CONFIG, 0x95, WHEEL_CONFIG_LEN as u8, 0x09, 0x31, 0xB1, 0x02,
+    0x85, id::SENSOR, 0x95, SENSOR_CONFIG_LEN as u8, 0x09, 0x32, 0xB1, 0x02,
+    0x85, id::INPUT, 0x95, INPUT_CONFIG_LEN as u8, 0x09, 0x33, 0xB1, 0x02,
     0x85, id::SENSOR_INIT, 0x95, SENSOR_INIT_LEN as u8, 0x09, 0x40, 0xB1, 0x02,
     0xC0,                   // End Collection
 ];
@@ -121,6 +214,8 @@ pub struct Ctl {
     /// Snapshots for GET, updated by the main loop.
     pub macro_state: MacroState,
     pub host_led: Option<HostLed>,
+    /// A DPI-shift button is held.
+    pub dpi_shift: bool,
     /// Wheel encoder diagnostics, filled by the main loop.
     pub wheel_log: WheelLog,
     pub sensor_init: SensorInitStatus,
@@ -144,6 +239,7 @@ impl Ctl {
             settings,
             macro_state: MacroState::Empty,
             host_led: None,
+            dpi_shift: false,
             wheel_log: WheelLog::new(),
             sensor_init: SensorInitStatus::default(),
             sensor_buf: [0; SENSOR_MAX_BYTES],
@@ -155,6 +251,20 @@ impl Ctl {
     /// The first `pairs` pairs uploaded through report 0x40.
     pub fn sensor_upload(&self, pairs: u8) -> &[u8] {
         &self.sensor_buf[..(2 * pairs as usize).min(SENSOR_MAX_BYTES)]
+    }
+
+    /// Event report (ID byte first) with the given [`event`] flags and the
+    /// current state.
+    pub fn event_report(&self, flags: u8) -> [u8; 1 + EVENT_LEN] {
+        let s = &self.settings;
+        [
+            id::EVENT,
+            flags,
+            s.active,
+            s.profile().stage,
+            macro_code(self.macro_state),
+            self.dpi_shift as u8,
+        ]
     }
 
     /// Takes the work queued by host writes since the last call.
@@ -193,10 +303,35 @@ impl Ctl {
                 body[0] = 0;
                 COMMAND_LEN
             }
+            id::CAPABILITIES => {
+                body[..CAPABILITIES_LEN].copy_from_slice(&capabilities());
+                CAPABILITIES_LEN
+            }
+            id::EVENT => {
+                body[..EVENT_LEN].copy_from_slice(&self.event_report(0)[1..]);
+                EVENT_LEN
+            }
             r if (id::PROFILE..id::PROFILE + NUM_PROFILES as u8).contains(&r) => {
                 let p = &self.settings.profiles[(r - id::PROFILE) as usize];
                 body[..PROFILE_LEN].copy_from_slice(&p.encode());
                 PROFILE_LEN
+            }
+            r if (id::PROFILE_EXT..id::PROFILE_EXT + NUM_PROFILES as u8).contains(&r) => {
+                let p = &self.settings.profiles[(r - id::PROFILE_EXT) as usize];
+                body[..PROFILE_EXT_LEN].copy_from_slice(&p.encode_ext());
+                PROFILE_EXT_LEN
+            }
+            id::INDICATORS => {
+                body[..INDICATORS_LEN].copy_from_slice(&self.settings.indicators.encode());
+                INDICATORS_LEN
+            }
+            id::SENSOR => {
+                body[..SENSOR_CONFIG_LEN].copy_from_slice(&self.settings.sensor.encode());
+                SENSOR_CONFIG_LEN
+            }
+            id::INPUT => {
+                body[..INPUT_CONFIG_LEN].copy_from_slice(&self.settings.input.encode());
+                INPUT_CONFIG_LEN
             }
             id::LED => {
                 body[..LED_LEN].copy_from_slice(&encode_led(self.host_led));
@@ -239,8 +374,9 @@ impl Ctl {
         let body = &data[1..];
         let ok = self.apply_set(rid, body);
         if ok
-            && (matches!(rid, id::STATE | id::LED | id::LED_IDLE)
+            && (matches!(rid, id::STATE | id::LED | id::LED_IDLE | id::INDICATORS)
                 || (id::PROFILE..id::PROFILE + NUM_PROFILES as u8).contains(&rid)
+                || (id::PROFILE_EXT..id::PROFILE_EXT + NUM_PROFILES as u8).contains(&rid)
                 || matches!(self.pending.command, Some(Command::Reload | Command::Defaults)))
         {
             self.pending.wake = true;
@@ -282,10 +418,46 @@ impl Ctl {
             r if (id::PROFILE..id::PROFILE + NUM_PROFILES as u8).contains(&r)
                 && body.len() == PROFILE_LEN =>
             {
-                let Some(p) = Profile::decode(body) else {
+                let p = &mut self.settings.profiles[(r - id::PROFILE) as usize];
+                let Some(new) = p.with_base(body) else {
                     return false;
                 };
-                self.settings.profiles[(r - id::PROFILE) as usize] = p;
+                *p = new;
+                self.pending.settings_changed = true;
+                true
+            }
+            r if (id::PROFILE_EXT..id::PROFILE_EXT + NUM_PROFILES as u8).contains(&r)
+                && body.len() == PROFILE_EXT_LEN =>
+            {
+                let p = &mut self.settings.profiles[(r - id::PROFILE_EXT) as usize];
+                let Some(new) = p.with_ext(body) else {
+                    return false;
+                };
+                *p = new;
+                self.pending.settings_changed = true;
+                true
+            }
+            id::INDICATORS if body.len() == INDICATORS_LEN => {
+                let Some(i) = Indicators::decode(body) else {
+                    return false;
+                };
+                self.settings.indicators = i;
+                self.pending.settings_changed = true;
+                true
+            }
+            id::SENSOR if body.len() == SENSOR_CONFIG_LEN => {
+                let Some(c) = SensorConfig::decode(body) else {
+                    return false;
+                };
+                self.settings.sensor = c;
+                self.pending.settings_changed = true;
+                true
+            }
+            id::INPUT if body.len() == INPUT_CONFIG_LEN => {
+                let Some(c) = InputConfig::decode(body) else {
+                    return false;
+                };
+                self.settings.input = c;
                 self.pending.settings_changed = true;
                 true
             }
@@ -412,13 +584,13 @@ mod tests {
             }
             i += 1;
         }
-        assert_eq!(seen, 11);
+        assert_eq!(seen, 19);
     }
 
     #[test]
     fn info_and_state() {
         let mut c = ctl();
-        assert_eq!(get(&mut c, id::INFO), [1, 4, 3, 5, 3, 0, 1, 0]);
+        assert_eq!(get(&mut c, id::INFO), [1, 5, 3, 5, 3, 0, 1, 0]);
         assert_eq!(get(&mut c, id::STATE), [2, 0, 1, 0]);
         assert!(c.get_report(0x77, &mut [0; MAX_REPORT]).is_none());
     }
@@ -568,6 +740,70 @@ mod tests {
         assert!(c.take_pending().wake);
         assert!(c.set_report(id::COMMAND, &[id::COMMAND, 1]));
         assert!(!c.take_pending().wake);
+    }
+
+    #[test]
+    fn capabilities_report() {
+        let mut c = ctl();
+        let r = get(&mut c, id::CAPABILITIES);
+        assert_eq!(r.len(), 1 + CAPABILITIES_LEN);
+        assert_eq!(r[1], PROTOCOL_VERSION);
+        assert_eq!(u32::from_le_bytes(r[2..6].try_into().unwrap()), feature::ALL);
+        assert_eq!(u16::from_le_bytes([r[8], r[9]]), 50);
+        assert_eq!(u16::from_le_bytes([r[10], r[11]]), 20_000);
+        assert_eq!(r[15], 0b1111); // solid, blink, breathe, spectrum
+        assert_eq!(r[16], 0b1111); // 1, 2, 4, 8 ms
+        assert_eq!(&r[22..34], &FUNCTION_CODES);
+        assert!(r[34..].iter().all(|&b| b == 0xFF));
+    }
+
+    #[test]
+    fn event_report_reflects_state() {
+        let mut c = ctl();
+        c.settings.active = 2;
+        c.macro_state = MacroState::Playing;
+        c.dpi_shift = true;
+        assert_eq!(c.event_report(event::STATE), [id::EVENT, 1, 2, 1, 2, 1]);
+        assert_eq!(get(&mut c, id::EVENT), [id::EVENT, 0, 2, 1, 2, 1]);
+    }
+
+    #[test]
+    fn profile_ext_set_keeps_base_and_vice_versa() {
+        let mut c = ctl();
+        let mut ext = get(&mut c, id::PROFILE_EXT + 1);
+        ext[1] = 1; // per-zone colours
+        ext[11] = 3; // spectrum
+        ext[14..16].copy_from_slice(&200u16.to_le_bytes()); // shift CPI
+        assert!(c.set_report(id::PROFILE_EXT + 1, &ext));
+        let p = c.take_pending();
+        assert!(p.settings_changed && p.wake);
+        assert_eq!(c.settings.profiles[1].shift_cpi, 200);
+        assert_eq!(c.settings.profiles[1].lighting.effect, Effect::Spectrum);
+        // Writing the base profile leaves the extension alone.
+        let base = get(&mut c, id::PROFILE + 1);
+        assert!(c.set_report(id::PROFILE + 1, &base));
+        assert_eq!(get(&mut c, id::PROFILE_EXT + 1), ext);
+        ext[14..16].copy_from_slice(&10u16.to_le_bytes());
+        assert!(!c.set_report(id::PROFILE_EXT + 1, &ext));
+    }
+
+    #[test]
+    fn device_config_reports() {
+        let mut c = ctl();
+        assert_eq!(get(&mut c, id::INDICATORS), [id::INDICATORS, 1, 0xDC, 0x05, 1]);
+        assert!(c.set_report(id::INDICATORS, &[id::INDICATORS, 0, 0xF4, 0x01, 0]));
+        assert!(!c.settings.indicators.dpi && !c.settings.indicators.profile_blink);
+        assert!(c.take_pending().wake);
+        assert_eq!(get(&mut c, id::SENSOR), [id::SENSOR, 0, 0, 0]);
+        assert!(c.set_report(id::SENSOR, &[id::SENSOR, 0b101, 0xF6, 0xFF]));
+        assert_eq!(c.settings.sensor.rotation_deg, -10);
+        assert!(c.settings.sensor.swap_xy && c.settings.sensor.invert_y);
+        assert!(!c.take_pending().wake);
+        assert!(!c.set_report(id::SENSOR, &[id::SENSOR, 0, 0xFF, 0x7F]));
+        assert_eq!(get(&mut c, id::INPUT), [id::INPUT, 1, 1, 3, 5]);
+        assert!(c.set_report(id::INPUT, &[id::INPUT, 2, 0, 8, 10]));
+        assert_eq!(c.settings.input.poll_ms, 2);
+        assert!(!c.set_report(id::INPUT, &[id::INPUT, 5, 0, 8, 10]));
     }
 
     #[test]
