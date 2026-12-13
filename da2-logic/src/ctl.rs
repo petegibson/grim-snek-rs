@@ -252,7 +252,7 @@ pub mod status {
 /// | 0 | 1 | reset cause ([`reset`]) |
 /// | 1 | 1 | status ([`status`]) |
 /// | 2 | 1 | sensor product ID read at its last start |
-/// | 3 | 1 | 0 |
+/// | 3 | 1 | app starts that failed (crash or watchdog) before the current run proved healthy |
 /// | 4 | 4 | uptime, seconds |
 /// | 8 | 2 | sensor errors (failed checks and reads) |
 /// | 10 | 2 | sensor restarts |
@@ -268,6 +268,7 @@ pub struct Diag {
     pub reset_cause: u8,
     pub status: u8,
     pub sensor_id: u8,
+    pub failed_starts: u8,
     pub uptime_s: u32,
     pub sensor_errors: u16,
     pub sensor_restarts: u16,
@@ -286,6 +287,7 @@ impl Diag {
         b[0] = self.reset_cause;
         b[1] = self.status;
         b[2] = self.sensor_id;
+        b[3] = self.failed_starts;
         b[4..8].copy_from_slice(&self.uptime_s.to_le_bytes());
         let counters = [
             self.sensor_errors,
@@ -304,12 +306,14 @@ impl Diag {
         b
     }
 
-    /// Zeroes the counters, keeping the reset cause, status and uptime.
+    /// Zeroes the counters, keeping the reset cause, status, start history
+    /// and uptime.
     pub fn clear(&mut self) {
         *self = Self {
             reset_cause: self.reset_cause,
             status: self.status,
             sensor_id: self.sensor_id,
+            failed_starts: self.failed_starts,
             uptime_s: self.uptime_s,
             ..Self::default()
         };
@@ -958,19 +962,20 @@ mod tests {
         assert_eq!(&r[1..24], b"v0.2.0-3-gabcdef1-dirty");
         assert!(r[24..].iter().all(|&b| b == 0));
         c.diag.reset_cause = reset::WATCHDOG;
+        c.diag.failed_starts = 2;
         c.diag.set_status(status::SENSOR_UP, true);
         c.diag.uptime_s = 70_000;
         bump(&mut c.diag.sensor_restarts);
         c.diag.wakeups = 3;
         let r = get(&mut c, id::DIAG);
-        assert_eq!(r[1..4], [reset::WATCHDOG, status::SENSOR_UP, 0]);
+        assert_eq!(r[1..5], [reset::WATCHDOG, status::SENSOR_UP, 0, 2]);
         assert_eq!(u32::from_le_bytes(r[5..9].try_into().unwrap()), 70_000);
         assert_eq!(r[11..13], [1, 0]);
         assert_eq!(r[25..27], [3, 0]);
         // Set clears the counters only.
         assert!(c.set_report(id::DIAG, &r));
         let r = get(&mut c, id::DIAG);
-        assert_eq!(r[1..4], [reset::WATCHDOG, status::SENSOR_UP, 0]);
+        assert_eq!(r[1..5], [reset::WATCHDOG, status::SENSOR_UP, 0, 2]);
         assert_eq!(u32::from_le_bytes(r[5..9].try_into().unwrap()), 70_000);
         assert!(r[9..].iter().all(|&b| b == 0));
         let mut d = Diag { saves: u16::MAX, ..Diag::default() };

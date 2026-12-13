@@ -292,7 +292,7 @@ next profile, `0x13` DPI shift (hold; protocol 5), `0x20` macro record
 | 0 | 1 | last reset cause: bit 0 power-on, 1 reset pin, 2 watchdog, 3 brown-out, 4 software (DFU, sensor script change, crash) |
 | 1 | 1 | status: bit 0 sensor running, 1 LED driver running, 2 the PC allows remote wakeup |
 | 2 | 1 | sensor product ID read at its last power-up |
-| 3 | 1 | 0 |
+| 3 | 1 | app starts that failed (crash or watchdog) before this run proved healthy (after 5 s); 0 with an older bootloader |
 | 4 | 4 | uptime, seconds |
 | 8 | 2 | sensor errors (failed checks and reads) |
 | 10 | 2 | sensor restarts |

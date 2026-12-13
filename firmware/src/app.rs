@@ -42,6 +42,9 @@ use crate::{board, config, watchdog};
 /// Delay between storing a new sensor script and restarting with it, so the
 /// host's SET_REPORT completes first (ms).
 const SENSOR_RESTART_MS: u32 = 100;
+/// Running this long counts as a healthy start, for the bootloader's
+/// crash-loop fallback (ms).
+const HEALTHY_AFTER_MS: u32 = 5000;
 /// Firmware build, from `git describe` (`build.rs`).
 const BUILD: &str = env!("GRIM_SNEK_BUILD");
 
@@ -243,6 +246,10 @@ fn main() -> ! {
             ctl.ctl.diag.uptime_s = ctl.ctl.diag.uptime_s.saturating_add(1);
         }
         watchdog::feed();
+        if ms == HEALTHY_AFTER_MS {
+            let failed = grim_boot::boot_request::report_healthy();
+            ctl.ctl.diag.failed_starts = failed.min(255) as u8;
+        }
 
         // --- Buttons (P0_1 has normally been low long enough already)
         let low_at = p0_1_low_at.take().unwrap_or_else(|| {

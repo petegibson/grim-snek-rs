@@ -39,7 +39,7 @@ which checks the buttons held at plug-in:
 
 | Held at plug-in | Result |
 |---|---|
-| nothing | start the app if its header and CRC are valid, else Grim Snek DFU |
+| nothing | start the app if its header and CRC are valid, else Grim Snek DFU; also DFU after the app failed to start 3 times in a row (below) |
 | wheel click | **Grim Snek DFU** (`1209:0001`, "Grim Snek DFU") |
 | wheel click + one of profile / DPI up / DPI down | **ROM USB mass storage** (drive "CRP DISABLD") |
 
@@ -105,6 +105,17 @@ and settings stay in place.
 - App package (`xtask pack`): a 256-byte header page (`GRIMAPP1`, length,
   CRC-32 of the app) followed by the app linked at `0x8100`. The bootloader
   starts the app only if the header, CRC and initial vectors check out.
+
+## Crash-loop fallback
+
+An update can pass the CRC and still crash or hang at start-up, which
+resets the mouse over and over (the watchdog catches a hang in about 1 s).
+The bootloader counts app starts in reserved RAM, which survives every
+reset but power-on; the app reports itself healthy after running 5 s. If
+the app is about to start a 4th time without that, the bootloader stays in
+Grim Snek DFU instead, ready for `just flash-app` (it forgets the count, so
+unplugging tries the app again). `da2ctl.py diag` shows how many starts
+failed before the current run.
 
 ## Brown-out
 

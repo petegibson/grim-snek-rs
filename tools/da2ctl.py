@@ -246,7 +246,8 @@ def show_diag(build, d):
      wakeups) = struct.unpack_from("<9H", d, 8)
     flag = lambda bit: "yes" if d[1] & bit else "no"
     print(f"build {build}")
-    print(f"up {up // 3600}h{up // 60 % 60:02}m{up % 60:02}s; last reset: {cause}")
+    print(f"up {up // 3600}h{up // 60 % 60:02}m{up % 60:02}s; last reset: {cause}; "
+          f"failed starts before this run: {d[3]}")
     print(f"sensor: running {flag(1)}, product ID 0x{d[2]:02x}, {s_err} errors, {s_restart} restarts")
     print(f"LED driver: running {flag(2)}, {l_err} errors, {l_restart} restarts")
     print(f"settings: {saves} saves, {save_fail} failed")

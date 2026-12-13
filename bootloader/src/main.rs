@@ -26,7 +26,11 @@ const MANIFESTATION_RESTART_DELAY_US: u32 = 250_000;
 #[entry]
 fn main() -> ! {
     let peripherals = pac::Peripherals::take().unwrap();
-    let software_dfu = boot_request::take(peripherals.syscon.sysrststat().read().sysrst().bit());
+    let reset = peripherals.syscon.sysrststat().read();
+    let software_dfu = boot_request::take(reset.sysrst().bit());
+    // RAM survives every reset but these, so the start count is only
+    // meaningful without them.
+    let fresh = reset.por().bit() || reset.bod().bit();
 
     // Match the runtime's LPC51U68 USB clock and VBUS setup.
     syscon::enable_clock(syscon::Periph::Iocon);
@@ -42,9 +46,17 @@ fn main() -> ! {
         .fold(0, |mask, pin| mask | (1 << pin));
     if held & wheel != 0 && (held & profile_or_dpi).count_ones() == 1 {
         iap([REINVOKE_ISP, USB_ISP, 0, 0, 0]);
-    } else if !software_dfu && held & wheel == 0 && flash::valid_app() {
-        boot_app();
     }
+    // Set when the app kept failing (crash or watchdog loop): stay in DFU.
+    let mut crash_loop = false;
+    if !software_dfu && held & wheel == 0 && flash::valid_app() {
+        if boot_request::count_start(fresh) <= boot_request::MAX_FAILED_STARTS {
+            boot_app();
+        }
+        boot_request::forget_starts();
+        crash_loop = true;
+    }
+    let _ = crash_loop; // shown on the LEDs (next change)
     // Staying in DFU, which writes flash: never on a sagging supply. (After
     // the button check, so the ROM USB chord works whatever happens here.)
     syscon::enable_brownout_reset();
