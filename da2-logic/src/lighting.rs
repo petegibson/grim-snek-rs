@@ -671,7 +671,7 @@ mod tests {
             assert!(lv.rgb[0][1] >= floor && lv.rgb[0][1] == lv.rgb[0][2], "{t}: {lv:?}");
         }
         assert_eq!(l.render_levels(1000, &f).rgb[0][1], 64 * 257);
-        // A breathe dimmer than MIN_STEPS allows peaks at 24 steps at 7/12.
+        // A breathe dimmer than MIN_STEPS allows peaks at MIN_STEPS steps at 7/12.
         f.brightness = 2;
         assert_eq!(u32::from(l.render_levels(1000, &f).rgb[0][1]), steps_level(MIN_STEPS, 7));
         // Steady brightness 2 is shown as it is.
