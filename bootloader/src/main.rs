@@ -45,6 +45,9 @@ fn main() -> ! {
     } else if !software_dfu && held & wheel == 0 && flash::valid_app() {
         boot_app();
     }
+    // Staying in DFU, which writes flash: never on a sagging supply. (After
+    // the button check, so the ROM USB chord works whatever happens here.)
+    syscon::enable_brownout_reset();
     clocks::init_fro_96mhz();
     timer::start(peripherals.ctimer0, clocks::MAIN_CLOCK_HZ);
     clocks::enable_usb_clock();

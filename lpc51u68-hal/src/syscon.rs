@@ -87,3 +87,19 @@ pub fn set_flexcomm_clock(fc: usize, src: FlexcommClock) {
         .fxcomclksel(fc)
         .write(|w| unsafe { w.bits(src as u32) });
 }
+
+/// Brown-out reset at level 3, 2.3 V (BODCTRL: BODRSTLEV = 3, BODRSTENA).
+const BODCTRL_RESET_2V3: u32 = 0b11 | (1 << 2);
+/// PDRUNCFG0 bit 7, PDEN_BOD_RST (powered at reset; cleared to be sure).
+const PDEN_BOD_RST: u32 = 1 << 7;
+
+/// Resets the chip if VDD falls below 2.3 V, so a flash erase or program
+/// never runs on a sagging supply (e.g. while the cable is pulled). USB
+/// needs VDD of at least 3.0 V, so a working mouse never trips it.
+pub fn enable_brownout_reset() {
+    let s = syscon();
+    // SAFETY: PDRUNCFGCLR0 is write-1-to-clear; BODCTRL is only written
+    // here, with its documented fields (UM11071).
+    s.pdruncfgclr0().write(|w| unsafe { w.bits(PDEN_BOD_RST) });
+    s.bodctrl().write(|w| unsafe { w.bits(BODCTRL_RESET_2V3) });
+}

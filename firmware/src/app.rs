@@ -92,6 +92,8 @@ fn main() -> ! {
     let delay = timer::start(dp.ctimer0, clocks::MAIN_CLOCK_HZ);
     let reset_cause = watchdog::take_reset_cause(&dp.syscon);
     watchdog::start(&dp.syscon);
+    // The app writes flash too (settings, sensor script).
+    lpc51u68_hal::syscon::enable_brownout_reset();
     defmt::info!("da2-firmware {=str} start, reset cause {=u8:#04x}", BUILD, reset_cause);
 
     // --- Settings

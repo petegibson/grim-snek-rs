@@ -106,6 +106,15 @@ and settings stay in place.
   CRC-32 of the app) followed by the app linked at `0x8100`. The bootloader
   starts the app only if the header, CRC and initial vectors check out.
 
+## Brown-out
+
+The bootloader (in DFU) and the app enable the chip's brown-out reset at
+2.3 V, so a flash erase or write never continues on a collapsing supply,
+e.g. when the cable is pulled mid-update. USB needs at least 3.0 V, so a
+working mouse never trips it. It is enabled after the bootloader's button
+check, so the ROM USB chord works regardless. An interrupted app update is
+still caught by the app CRC, and the settings ring by its page CRCs.
+
 ## Recovery
 
 - Bad firmware: plug in holding the wheel click and `just flash-app` a good one.
