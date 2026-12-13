@@ -8,8 +8,9 @@ with or endorsed by Razer.
 - 3 on-board profiles with lighting (per-LED colours, solid / blink /
   breathe / spectrum), up to 5 DPI stages with optional separate Y CPI, a
   hold-for-DPI-shift button and button mapping; stored in flash.
-- Report rate, button debounce, sensor rotation/orientation and the
-  DPI/profile indicators are settings too.
+- Report rate, button debounce (optionally eager on the mechanical
+  buttons), sensor rotation/orientation and the DPI/profile indicators are
+  settings too.
 - Macro record/playback, host-controlled LEDs, optional LED idle timeout
   (fade to off or a dim glow; ignores desk vibration).
 - Scroll wheel decoder that learns the encoder's detent positions
@@ -18,7 +19,9 @@ with or endorsed by Razer.
   restarted if they stop answering; a diagnostics report counts what
   happened. A click (or deliberate movement) wakes a sleeping PC.
 - USB DFU bootloader: firmware updates with `dfu-util`, with button-chord
-  recovery into DFU or the NXP ROM's USB drive.
+  recovery into DFU or the NXP ROM's USB drive. Updates (even a mass
+  erase) keep the sensor script and settings; it falls back to DFU if an
+  update keeps crashing, and shows DFU mode on the LEDs.
 - `tools/da2ctl.py` to configure it all from Linux; the protocol is
   documented and self-describing (capabilities and change events) so
   other configuration tools are easy to write.
@@ -37,7 +40,7 @@ just build && just test
 Then follow [`docs/boot-and-flash.md`](docs/boot-and-flash.md):
 
 ```sh
-just install-bootloader /dev/sdX   # backs up the stock flash first, then installs (untested, see below)
+just install-bootloader /dev/sdX   # backs up the stock flash first, then installs
 just flash-app                     # mouse plugged in holding the wheel click
 just sensor-init                   # store your own sensor power-up script
 just ctl info
@@ -48,11 +51,15 @@ the firmware image. `just backup` extracts it from your own mouse's stock
 firmware. Without it, everything except pointer motion works and the logo
 blinks red.
 
-**Untested recipes:** `just backup` and `just install-bootloader` have not yet
-been run end to end. The bootloader was installed on the test mouse with the
-same drive commands, but the recipes as written (read-only backup mount,
-backup before install, extraction) are new. Restoring a stock backup is also
-untested (`docs/boot-and-flash.md`). Check each step's output.
+Reinstalling the bootloader later (wheel click + DPI or profile at plug-in
+opens the ROM drive, no case opening) erases the whole flash: save the
+sensor script and settings first with `just backup-persistent`, and put
+them back with `just restore-persistent` instead of `just sensor-init`.
+
+**Partly tested:** `just install-bootloader` and the persistent backup /
+restore have been run end to end reinstalling over Grim Snek. Backing up and
+extracting from *stock* firmware through the recipes, and restoring a stock
+backup, have not (`docs/boot-and-flash.md`). Check each step's output.
 
 ## USB IDs
 
@@ -65,7 +72,20 @@ Install `udev/70-grim-snek.rules` for access without root.
 
 ## Layout
 
-See [`docs/BUILD.md`](docs/BUILD.md) and [`docs/README.md`](docs/README.md).
+| Crate / folder | What |
+|---|---|
+| `firmware/` | the mouse firmware (hardware side of the main loop) |
+| `da2-logic/` | everything testable on the host: main-loop decisions, settings, control protocol, sensor and LED drivers, wheel decoder |
+| `bootloader/`, `grim-boot/` | the DFU bootloader and what it shares with the app (flash layout, image header, RAM mailbox) |
+| `lpc51u68-pac/` | peripheral access crate generated with svd2rust from NXP's SVD (`generate.sh` pins the sources and tools) |
+| `lpc51u68-hal/` | a minimal HAL: clocks, GPIO, IOCON, I2C and SPI masters, timer, syscon, and a USB device driver for `usb-device` |
+| `xtask/`, `tools/`, `udev/` | image packing and checks, `da2ctl.py` and the firmware extractor, udev rules |
+
+The PAC and HAL are written for this mouse and not published, but nothing in
+them is mouse-specific, so they may be a useful start for other LPC51U68
+projects; the HAL only covers what the firmware uses.
+
+More in [`docs/BUILD.md`](docs/BUILD.md) and [`docs/README.md`](docs/README.md).
 
 ## Licence
 
