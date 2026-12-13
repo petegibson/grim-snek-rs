@@ -1,6 +1,6 @@
 use core::cell::Cell;
 
-use grim_boot::{image, Erase, APP_START, DFU_MEM_MAP, ERASE_ALL, FLASH_END, PAGE_LEN};
+use grim_boot::{image, Erase, APP_START, DFU_MEM_MAP, FLASH_END, PAGE_LEN};
 use lpc51u68_hal::{clocks, timer};
 use usbd_dfu::{DFUManifestationError, DFUMemError, DFUMemIO};
 
@@ -57,8 +57,10 @@ impl DFUMemIO for ApplicationFlash<'_> {
     const MEM_INFO_STRING: &'static str = DFU_MEM_MAP;
     const TRANSFER_SIZE: u16 = PAGE_SIZE as u16;
     const PROGRAM_TIME_MS: u32 = 10;
-    const ERASE_TIME_MS: u32 = 200;
-    const FULL_ERASE_TIME_MS: u32 = 2000;
+    const ERASE_TIME_MS: u32 = grim_boot::ERASE_MS + 20;
+    // The host sleeps this long, then waits up to its own transfer timeout
+    // (dfu-util: 5 s) for the status: together enough for the worst case.
+    const FULL_ERASE_TIME_MS: u32 = grim_boot::MASS_ERASE_MAX_MS - 4000;
     const MANIFESTATION_TIME_MS: u32 = 100;
     const MANIFESTATION_TOLERANT: bool = false;
 
@@ -125,9 +127,16 @@ impl DFUMemIO for ApplicationFlash<'_> {
         Self::run_erase(grim_boot::erase(address).ok_or(DFUMemError::Address)?)
     }
 
-    /// Everything but the persistent area (sensor script, settings).
+    /// Everything but the persistent area (sensor script, settings),
+    /// skipping blocks that are blank already.
     fn erase_all(&mut self) -> Result<(), DFUMemError> {
-        ERASE_ALL.into_iter().try_for_each(Self::run_erase)
+        let blank = |address: u32, len: u32| {
+            // SAFETY: grim_boot only asks about app-region flash.
+            unsafe { core::slice::from_raw_parts(address as *const u8, len as usize) }
+                .iter()
+                .all(|&b| b == 0xFF)
+        };
+        grim_boot::mass_erase(blank, Self::run_erase)
     }
 
     fn manifestation(&mut self) -> Result<(), DFUManifestationError> {

@@ -76,11 +76,47 @@ pub fn erase(address: u32) -> Option<Erase> {
     }
 }
 
-/// A DFU mass erase: everything from [`APP_START`] up to the persistent area.
-pub const ERASE_ALL: [Erase; 2] = [
-    Erase::Sectors(APP_START / SECTOR_LEN, PAGED_START / SECTOR_LEN - 1),
-    Erase::Pages(PAGED_START / PAGE_LEN, PERSIST_START / PAGE_LEN - 1),
-];
+/// Time one erase takes, sector or page (ms; 101 measured on the mouse).
+pub const ERASE_MS: u32 = 101;
+/// Worst-case DFU mass erase time (ms): every block before the persistent
+/// area erased one by one (6 sectors, 95 pages: about 10 s).
+pub const MASS_ERASE_MAX_MS: u32 =
+    ERASE_MS * ((PAGED_START - APP_START) / SECTOR_LEN + (PERSIST_START - PAGED_START) / PAGE_LEN);
+
+/// A DFU mass erase: every erase block from [`APP_START`] up to the
+/// persistent area that is not blank already (`blank(address, len)`),
+/// as runs of consecutive blocks, one [`Erase`] per run. Each erase takes
+/// ~100 ms whatever its size, and an app rarely reaches the paged last
+/// sector, so skipping blank blocks makes a mass erase take well under a
+/// second instead of ~10 s.
+pub fn mass_erase<E>(
+    blank: impl Fn(u32, u32) -> bool,
+    mut run: impl FnMut(Erase) -> Result<(), E>,
+) -> Result<(), E> {
+    let mut pending: Option<Erase> = None;
+    let mut a = APP_START;
+    while a < PERSIST_START {
+        let (len, kind): (u32, fn(u32, u32) -> Erase) = if a < PAGED_START {
+            (SECTOR_LEN, Erase::Sectors)
+        } else {
+            (PAGE_LEN, Erase::Pages)
+        };
+        let n = a / len;
+        if !blank(a, len) {
+            pending = match pending {
+                Some(Erase::Sectors(f, l)) if a < PAGED_START && l + 1 == n => Some(Erase::Sectors(f, n)),
+                Some(Erase::Pages(f, l)) if a >= PAGED_START && l + 1 == n => Some(Erase::Pages(f, n)),
+                Some(p) => {
+                    run(p)?;
+                    Some(kind(n, n))
+                }
+                None => Some(kind(n, n)),
+            };
+        }
+        a += len;
+    }
+    pending.map_or(Ok(()), run)
+}
 
 /// Marks the bootloader's build text in its flash, for the app to report.
 pub const BOOT_INFO_MAGIC: &[u8; 8] = b"GRIMBOOT";
@@ -190,7 +226,35 @@ mod tests {
         for bad in [0, 0x7F00, 0x8100, 0x38080, FLASH_END] {
             assert_eq!(erase(bad), None);
         }
-        assert_eq!(ERASE_ALL, [Erase::Sectors(1, 6), Erase::Pages(0x380, 0x3DE)]);
         assert_eq!(0x3DE * PAGE_LEN + PAGE_LEN, PERSIST_START);
+    }
+
+    fn plan(used: &[(u32, u32)]) -> Vec<Erase> {
+        let mut out = vec![];
+        let blank = |a: u32, len: u32| !used.iter().any(|&(s, e)| s < a + len && a < e);
+        mass_erase::<()>(blank, |e| {
+            out.push(e);
+            Ok(())
+        })
+        .unwrap();
+        out
+    }
+
+    #[test]
+    fn mass_erase_skips_blank_blocks_and_the_persistent_area() {
+        // A 40 KiB app: sectors 1 and 2 only.
+        assert_eq!(plan(&[(0x8000, 0x8000 + 40 * 1024)]), [Erase::Sectors(1, 2)]);
+        // Everything used, persistent area included: all but the persistent area.
+        assert_eq!(
+            plan(&[(0x8000, FLASH_END)]),
+            [Erase::Sectors(1, 6), Erase::Pages(0x380, 0x3DE)]
+        );
+        // Gaps split the runs.
+        assert_eq!(
+            plan(&[(0x8000, 0x8100), (0x20000, 0x20001), (0x38100, 0x38300)]),
+            [Erase::Sectors(1, 1), Erase::Sectors(4, 4), Erase::Pages(0x381, 0x382)]
+        );
+        assert_eq!(plan(&[(PERSIST_START, FLASH_END)]), []);
+        assert_eq!(MASS_ERASE_MAX_MS, 101 * (6 + 95));
     }
 }
