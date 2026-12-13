@@ -195,6 +195,7 @@ version = "0.2.0"
 dependencies = [
  "cortex-m",
  "cortex-m-rt",
+ "da2-logic",
  "grim-boot",
  "lpc51u68-hal",
  "lpc51u68-pac",

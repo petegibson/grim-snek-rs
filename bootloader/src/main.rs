@@ -2,6 +2,7 @@
 #![no_main]
 
 mod flash;
+mod leds;
 
 use core::{cell::Cell, panic::PanicInfo};
 use cortex_m_rt::entry;
@@ -56,12 +57,12 @@ fn main() -> ! {
         boot_request::forget_starts();
         crash_loop = true;
     }
-    let _ = crash_loop; // shown on the LEDs (next change)
     // Staying in DFU, which writes flash: never on a sagging supply. (After
     // the button check, so the ROM USB chord works whatever happens here.)
     syscon::enable_brownout_reset();
     clocks::init_fro_96mhz();
-    timer::start(peripherals.ctimer0, clocks::MAIN_CLOCK_HZ);
+    let delay = timer::start(peripherals.ctimer0, clocks::MAIN_CLOCK_HZ);
+    let mut leds = leds::DfuLeds::new(peripherals.flexcomm4, peripherals.i2c4, delay, crash_loop);
     clocks::enable_usb_clock();
 
     let bus = usb::UsbBus::new(peripherals.usb0);
@@ -74,6 +75,7 @@ fn main() -> ! {
 
     loop {
         device.poll(&mut [&mut dfu]);
+        leds.update();
         if restart_requested_at.get().is_some_and(|start| {
             timer::now_us().wrapping_sub(start) >= MANIFESTATION_RESTART_DELAY_US
         }) {

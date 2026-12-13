@@ -16,6 +16,7 @@ bench = false
 [dependencies]
 cortex-m = { version = "0.7.7", features = ["critical-section-single-core"] }
 cortex-m-rt = "0.7.5"
+da2-logic = { path = "../da2-logic" }
 grim-boot = { path = "../grim-boot" }
 lpc51u68-hal = { path = "../lpc51u68-hal" }
 lpc51u68-pac = { path = "../lpc51u68-pac", features = ["rt", "critical-section"] }

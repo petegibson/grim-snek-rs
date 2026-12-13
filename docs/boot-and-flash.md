@@ -46,6 +46,10 @@ which checks the buttons held at plug-in:
 The running firmware also offers a DFU runtime interface, so `dfu-util`
 switches it into the bootloader without any buttons (`just flash-app`).
 
+In Grim Snek DFU all LEDs breathe **blue**, or **red** when it is there
+because the app kept failing to start (crash-loop fallback, below). The
+ROM's USB mass storage mode leaves them off.
+
 ## Before installing: back up the stock firmware
 
 > **Untested:** `just backup` and `just install-bootloader` have not yet been
