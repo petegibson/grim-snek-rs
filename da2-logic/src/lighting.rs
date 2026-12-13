@@ -42,7 +42,6 @@ const PROFILE_BLINKS: u32 = 3;
 const RECORD_PERIOD_MS: u32 = 800;
 const RECORD_PEAK: u8 = 200;
 const PLAY_PERIOD_MS: u32 = 2000;
-const PLAY_LOW: u8 = 2;
 const PLAY_PEAK: u8 = 24;
 /// Minimum brightness for the DPI and profile flashes so they stay visible
 /// on a dim profile.
@@ -205,8 +204,8 @@ pub struct Frame {
     pub sensor_missing: bool,
     /// Idle fade factor (`crate::idle::Idle::level`), 65535 = awake.
     pub idle_level: u16,
-    /// The idle fade is under way (it stays above [`MIN_ANIMATED`] until
-    /// it ends).
+    /// The idle fade is under way (it stays above [`FLOOR_STEPS`] until it
+    /// ends).
     pub idle_fading: bool,
 }
 
@@ -243,59 +242,111 @@ fn pulse(now: u32, period: u32) -> u16 {
     (t * t / 65535) as u16
 }
 
-/// Animations (breathe, pulses, the idle fade) keep the brightest channel
-/// at least this bright (16-bit level; 4.5 PWM steps, 1.8% of full): from
-/// there up the hardware's steady levels are under 10% apart
-/// (`crate::led_levels`), below it the steps show. Steady settings below it
-/// are shown as they are.
-pub const MIN_ANIMATED: u32 = 1157;
+/// Current scaling, twelfths of IMAX, from lowest (IS31FL3206 table 5).
+pub const SCALES_TWELFTHS: [u8; 4] = [7, 9, 11, 12];
+/// An animation's peak gets at least this many PWM steps at the lowest
+/// current, so it fades in fine steps: a dimmer animation is raised to
+/// it (24 × 7/12 = 14 of 255).
+pub const MIN_STEPS: u32 = 24;
+/// Animations (breathe, pulses, the idle fade while it runs) dip no lower
+/// than this many PWM steps at their current: below it each step is 25% or
+/// more.
+pub const FLOOR_STEPS: u32 = 4;
 
-/// LED outputs, red, green, blue per zone, at 16 bits (65535 = full
-/// PWM): [`Lighting::render_levels`], for `crate::dither`.
-pub type Levels = [[u16; 3]; NUM_ZONES];
+/// LED outputs ([`Lighting::render_levels`], for `crate::led_levels`):
+/// red, green, blue per zone at 16 bits (65535 = full PWM at full
+/// current), and each zone's current in twelfths of IMAX, chosen from its
+/// animation's peak so it stays put while the animation runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Levels {
+    pub rgb: [[u16; 3]; NUM_ZONES],
+    pub twelfths: [u8; NUM_ZONES],
+}
 
-/// One LED before rounding: a colour and a gain (65535 = full), so
+/// One LED before rounding: a colour, a gain (65535 = full), so
 /// brightness, effects and the idle fade multiply without losing the
-/// low end to 8-bit rounding at each step.
+/// low end to 8-bit rounding at each step, and the gain the animation
+/// peaks at (which picks the current).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Px {
     c: Rgb,
     g: u16,
+    peak: u16,
 }
 
 const DARK: Px = Px {
     c: Rgb::new(0, 0, 0),
     g: 0,
+    peak: 0,
 };
 
 /// `c` at brightness `b`.
 const fn px(c: Rgb, b: u8) -> Px {
-    Px {
-        c,
-        g: b as u16 * 257,
-    }
+    let g = b as u16 * 257;
+    Px { c, g, peak: g }
+}
+
+/// 16-bit level of PWM step count `steps` at `twelfths` of IMAX.
+const fn steps_level(steps: u32, twelfths: u32) -> u32 {
+    steps * twelfths * 257 / 12
 }
 
 impl Px {
-    /// Further dimmed by `b` (65535 = unchanged).
+    /// Further dimmed by `b` (65535 = unchanged); the peak stays.
     fn dim(self, b: u16) -> Px {
         Px {
-            c: self.c,
             g: ((u32::from(self.g) * u32::from(b) + 32767) / 65535) as u16,
+            ..self
         }
     }
 
-    /// Raised to [`MIN_ANIMATED`] on its brightest channel if dimmer, but
-    /// never above gain `top` (the undimmed brightness).
-    fn floored(self, top: u16) -> Px {
-        let m = u32::from(self.c.r.max(self.c.g).max(self.c.b));
+    fn brightest(self) -> u32 {
+        u32::from(self.c.r.max(self.c.g).max(self.c.b))
+    }
+
+    /// Current for this LED: the lowest that still fits the peak of its
+    /// brightest channel in the 8-bit PWM (most PWM steps).
+    fn twelfths(self) -> u8 {
+        let peak = self.brightest() * u32::from(self.peak) / 255;
+        SCALES_TWELFTHS
+            .into_iter()
+            .find(|&k| peak <= steps_level(255, u32::from(k)))
+            .unwrap_or(12)
+    }
+
+    /// For an animation: the peak raised, if needed, so the brightest
+    /// channel has [`MIN_STEPS`] PWM steps at the lowest current (gain
+    /// and peak scaled together, so the colour stays).
+    fn min_steps(self) -> Px {
+        let m = self.brightest();
+        if m == 0 || self.peak == 0 {
+            return self;
+        }
+        let want = (steps_level(MIN_STEPS, u32::from(SCALES_TWELFTHS[0])) * 255).div_ceil(m);
+        if u32::from(self.peak) >= want {
+            return self;
+        }
+        let want = want.min(65535);
+        Px {
+            c: self.c,
+            g: (u32::from(self.g) * want / u32::from(self.peak)) as u16,
+            peak: want as u16,
+        }
+    }
+
+    /// For an animation: no dimmer than [`FLOOR_STEPS`] PWM steps at its
+    /// current on the brightest channel (never above the peak).
+    fn floored(self) -> Px {
+        let m = self.brightest();
         if m == 0 {
             return self;
         }
-        let floor = (MIN_ANIMATED * 255).div_ceil(m).min(u32::from(top)) as u16;
+        let floor = (steps_level(FLOOR_STEPS, u32::from(self.twelfths())) * 255)
+            .div_ceil(m)
+            .min(u32::from(self.peak)) as u16;
         Px {
-            c: self.c,
             g: self.g.max(floor),
+            ..self
         }
     }
 
@@ -350,8 +401,7 @@ fn animate(
             Effect::Blink if p < period / 2 => px(zones[i], brightness),
             Effect::Blink => DARK,
             Effect::Breathe => {
-                let full = px(zones[i], brightness);
-                full.dim(pulse(p, period)).floored(full.g)
+                px(zones[i], brightness).min_steps().dim(pulse(p, period)).floored()
             }
             Effect::Spectrum => px(hue(p * 1536 / period), brightness),
             Effect::Fade => {
@@ -389,7 +439,9 @@ impl Lighting {
 
     /// The LED colours (final PWM values, rounded to 8 bits) for `now`.
     pub fn render(&mut self, now: u32, f: &Frame) -> [Rgb; NUM_ZONES] {
-        self.render_levels(now, f).map(|[r, g, b]| Rgb::new(to_u8(r), to_u8(g), to_u8(b)))
+        self.render_levels(now, f)
+            .rgb
+            .map(|[r, g, b]| Rgb::new(to_u8(r), to_u8(g), to_u8(b)))
     }
 
     /// The LED outputs for `now` at 16 bits.
@@ -414,28 +466,29 @@ impl Lighting {
         }
 
         if f.suspended {
-            return [[0; 3]; NUM_ZONES];
+            return Levels {
+                rgb: [[0; 3]; NUM_ZONES],
+                twelfths: [12; NUM_ZONES],
+            };
         }
         let flash_b = f.brightness.max(FLASH_MIN_BRIGHTNESS);
         if let Some(at) = self.profile {
             let on = (now.wrapping_sub(at) / PROFILE_BLINK_MS).is_multiple_of(2);
             let c = if on { px(f.colour, flash_b) } else { OFF };
-            return [c.level(); NUM_ZONES];
+            return Levels {
+                rgb: [c.level(); NUM_ZONES],
+                twelfths: [c.twelfths(); NUM_ZONES],
+            };
         }
 
         let mut out = match f.macro_state {
             MacroState::Recording => {
-                let full = px(Rgb::new(255, 0, 0), RECORD_PEAK);
-                [full.dim(pulse(now, RECORD_PERIOD_MS)).floored(full.g); NUM_ZONES]
+                let full = px(Rgb::new(255, 0, 0), RECORD_PEAK).min_steps();
+                [full.dim(pulse(now, RECORD_PERIOD_MS)).floored(); NUM_ZONES]
             }
             MacroState::Playing => {
-                let span = u32::from(PLAY_PEAK - PLAY_LOW) * 257;
-                let g = u32::from(PLAY_LOW) * 257 + u32::from(pulse(now, PLAY_PERIOD_MS)) * span / 65535;
-                let p = Px {
-                    c: Rgb::new(0, 255, 0),
-                    g: g as u16,
-                };
-                [p.floored(u16::from(PLAY_PEAK) * 257); NUM_ZONES]
+                let full = px(Rgb::new(0, 255, 0), PLAY_PEAK).min_steps();
+                [full.dim(pulse(now, PLAY_PERIOD_MS)).floored(); NUM_ZONES]
             }
             MacroState::Empty | MacroState::Paused => match self.host {
                 Some((l, at)) => animate(
@@ -472,13 +525,16 @@ impl Lighting {
             out = out.map(|c| {
                 let d = c.dim(f.idle_level);
                 if f.idle_fading {
-                    d.floored(c.g)
+                    d.floored()
                 } else {
                     d
                 }
             });
         }
-        out.map(Px::level)
+        Levels {
+            rgb: out.map(Px::level),
+            twelfths: out.map(Px::twelfths),
+        }
     }
 }
 
@@ -542,13 +598,13 @@ mod tests {
         f.macro_state = MacroState::Recording;
         let peak = l.render(RECORD_PERIOD_MS / 2, &f)[0];
         assert_eq!(peak, Rgb::new(RECORD_PEAK, 0, 0));
-        // Bottoms out at the animation floor, 4.5 PWM steps.
-        assert_eq!(l.render(0, &f)[0], Rgb::new(5, 0, 0));
+        // Bottoms out at the floor, 4 PWM steps (at 11/12 of IMAX: 3.7).
+        assert_eq!(l.render(0, &f)[0], Rgb::new(4, 0, 0));
         f.macro_state = MacroState::Playing;
         let g = l.render(PLAY_PERIOD_MS / 2, &f)[2];
         assert_eq!(g, Rgb::new(0, PLAY_PEAK, 0));
-        // PLAY_LOW is below the animation floor.
-        assert_eq!(l.render(0, &f)[2], Rgb::new(0, 5, 0));
+        // Faint: 24/255 runs at 7/12 of IMAX, floor 4 steps = 2.3.
+        assert_eq!(l.render(0, &f)[2], Rgb::new(0, 2, 0));
     }
 
     #[test]
@@ -587,7 +643,7 @@ mod tests {
         };
         assert_eq!(l.render(0, &f), zones);
         f.lighting.effect = Effect::Breathe;
-        let floor = [Rgb::new(5, 0, 0), Rgb::new(0, 5, 0), Rgb::new(0, 0, 5)];
+        let floor = [Rgb::new(4, 0, 0), Rgb::new(0, 4, 0), Rgb::new(0, 0, 4)];
         assert_eq!(l.render(0, &f), floor);
         assert_eq!(l.render(500, &f), zones);
         f.lighting.effect = Effect::Spectrum;
@@ -598,7 +654,7 @@ mod tests {
     }
 
     #[test]
-    fn animations_stay_above_the_floor_but_steady_dim_settings_do_not() {
+    fn animations_keep_their_current_and_enough_pwm_steps() {
         let mut l = Lighting::new();
         let mut f = frame();
         let cyan = Rgb::new(0, 255, 255);
@@ -607,23 +663,32 @@ mod tests {
         f.brightness = 64;
         f.lighting.effect = Effect::Breathe;
         f.lighting.period_ms = 2000;
+        let floor = steps_level(FLOOR_STEPS, 7) as u16;
         for t in (0..2000).step_by(2) {
-            let lv = l.render_levels(t, &f)[0];
-            assert!(u32::from(lv[1]) >= MIN_ANIMATED && lv[1] == lv[2], "{t}: {lv:?}");
+            let lv = l.render_levels(t, &f);
+            // 64/255 fits in 7/12 of IMAX: the lowest current, all the way.
+            assert_eq!(lv.twelfths, [7; 3], "{t}");
+            assert!(lv.rgb[0][1] >= floor && lv.rgb[0][1] == lv.rgb[0][2], "{t}: {lv:?}");
         }
-        // A breathe dimmer than the floor stays at its own brightness.
+        assert_eq!(l.render_levels(1000, &f).rgb[0][1], 64 * 257);
+        // A breathe dimmer than MIN_STEPS allows peaks at 24 steps at 7/12.
         f.brightness = 2;
-        assert_eq!(l.render(0, &f)[0], Rgb::new(0, 2, 2));
+        assert_eq!(u32::from(l.render_levels(1000, &f).rgb[0][1]), steps_level(MIN_STEPS, 7));
         // Steady brightness 2 is shown as it is.
         f.lighting.effect = Effect::Solid;
         assert_eq!(l.render(0, &f)[0], Rgb::new(0, 2, 2));
-        // The idle fade stops at the floor while fading, not after.
+        // Bright: full current.
+        f.brightness = 255;
+        assert_eq!(l.render_levels(0, &f).twelfths, [12; 3]);
+        // The idle fade stops at the floor while fading, not after; the
+        // current stays that of the awake brightness.
         f.brightness = 64;
         f.idle_level = 0;
         f.idle_fading = true;
-        assert_eq!(l.render(0, &f)[0], Rgb::new(0, 5, 5));
+        let lv = l.render_levels(0, &f);
+        assert_eq!((lv.rgb[0][1], lv.twelfths[0]), (floor, 7));
         f.idle_fading = false;
-        assert_eq!(l.render(0, &f)[0], Rgb::new(0, 0, 0));
+        assert_eq!(l.render_levels(0, &f).rgb[0], [0; 3]);
     }
 
     #[test]
@@ -645,7 +710,7 @@ mod tests {
         assert_eq!(l.render(600, &f), [off, off, white]);
         // Breathe: the wheel is at its dimmest when the others peak.
         f.lighting.effect = Effect::Breathe;
-        let dim = Rgb::new(5, 5, 5);
+        let dim = Rgb::new(4, 4, 4);
         assert_eq!(l.render(500, &f), [white, white, dim]);
         assert_eq!(l.render(0, &f), [dim, dim, white]);
         // Spectrum spread over the LEDs (a third of a turn apart).
