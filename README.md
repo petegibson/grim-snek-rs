@@ -27,7 +27,7 @@ Use at your own risk.
 ## Quick start
 
 ```sh
-nix-shell -p gcc just          # or install rustup, just, a C linker, dfu-util
+nix develop                    # or install rustup, just, a C linker, dfu-util
 just build && just test
 ```
 

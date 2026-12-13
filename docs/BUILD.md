@@ -28,13 +28,11 @@ udev/                 udev rules for user access
   installed, the recipe runs it with `nix run nixpkgs#dfu-util`),
   `udisksctl`, `lsblk` and `findmnt` for the ROM drive recipes (Linux),
   Python 3 for the tools, and optionally `probe-rs` for logs.
-
-With Nix, `nix develop` (flake) or `nix-shell` gives a shell with all of
-these, the same in both (`nix/devshell.nix`, nixpkgs pinned by
-`flake.lock`; Linux and Apple-silicon macOS). It is optional: the
-justfile does not depend on it. A clone that uses git's SHA-256 object
-format cannot be read by Nix's flake fetcher yet: use `nix-shell` there.
 - Only for regenerating the PAC: `cargo install --locked svd2rust@0.37.1 form@0.13.0`.
+
+With Nix, `nix develop` gives a shell with all of these (`flake.nix`,
+nixpkgs pinned by `flake.lock`; Linux and Apple-silicon macOS). It is
+optional: the justfile does not depend on it.
 
 The build needs no Razer data: the sensor power-up script is stored on the
 mouse separately (`sensor.md`).
