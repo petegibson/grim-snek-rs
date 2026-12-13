@@ -53,7 +53,7 @@ ID_SENSOR, SENSOR_LEN = 0x32, 3
 ID_INPUT, INPUT_LEN = 0x33, 4
 RATES = {1000: 1, 500: 2, 250: 4, 125: 8}
 FEATURES = ["profiles", "profile-ext", "host-led", "led-idle", "indicators", "wheel-log",
-            "wheel-config", "sensor", "input", "sensor-init", "events", "xy-cpi", "macros"]
+            "wheel-config", "sensor", "input", "sensor-init", "events", "xy-cpi", "macros", "screen-y"]
 LEN = {ID_INFO: 7, ID_STATE: 3, ID_COMMAND: 1, ID_LED: 15}
 PROFILE_LEN = 24
 NUM_PROFILES = 3
@@ -214,7 +214,8 @@ def show_indicators(r):
 def show_sensor_cfg(r):
     flags, rot = r[0], struct.unpack_from("<h", r, 1)[0]
     names = [n for b, n in [(1, "swap-xy"), (2, "invert-x"), (4, "invert-y")] if flags & b]
-    print(f"sensor: orientation {', '.join(names) or 'normal'}, rotation {rot} degrees")
+    yaxis = "screen vertical" if flags & 8 else "mouse forward/back"
+    print(f"sensor: orientation {', '.join(names) or 'normal'}, rotation {rot} degrees, Y CPI along {yaxis}")
 
 
 def show_input(r):
@@ -446,6 +447,8 @@ def main():
     sp.add_argument("--invert-x", choices=["yes", "no"])
     sp.add_argument("--invert-y", choices=["yes", "no"])
     sp.add_argument("--rotate", type=int, help="degrees, -180..180; positive turns pointer motion clockwise")
+    sp.add_argument("--y-axis", choices=["mouse", "screen"],
+                    help="separate Y CPI along the mouse's forward/back axis (default) or the screen's vertical")
     sp = sub.add_parser("input", help="show or change the report rate and button debounce")
     sp.add_argument("--rate", type=int, choices=sorted(RATES), help="report rate in Hz")
     sp.add_argument("--lockout", type=int, help="left/right (optical) lockout ms, 0-30")
@@ -611,7 +614,8 @@ def main():
         elif args.cmd == "sensor":
             r = bytearray(dev.get(ID_SENSOR, SENSOR_LEN))
             new = bytearray(r)
-            for bit, val in [(1, args.swap_xy), (2, args.invert_x), (4, args.invert_y)]:
+            for bit, val in [(1, args.swap_xy), (2, args.invert_x), (4, args.invert_y),
+                             (8, {"screen": "yes", "mouse": "no"}.get(args.y_axis))]:
                 if val:
                     new[0] = new[0] | bit if val == "yes" else new[0] & ~bit
             if args.rotate is not None:

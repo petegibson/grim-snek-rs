@@ -17,7 +17,7 @@
 //! | 0x20 led    | 15  | get/set | mode, effect, period (u16), timeout s, brightness, 3 × RGB |
 //! | 0x21 led idle | 4 | get/set | idle timeout s (u16, 0 = never), wake distance mm, idle brightness (`crate::idle::IdleConfig`) |
 //! | 0x22 indicators | 4 | get/set | DPI indicator, its duration (u16 ms), profile blink (`crate::lighting::Indicators`) |
-//! | 0x32 sensor | 3   | get/set | orientation flags, rotation (i16 degrees) (`crate::orient::SensorConfig`) |
+//! | 0x32 sensor | 3   | get/set | orientation and screen-Y flags, rotation (i16 degrees) (`crate::orient::SensorConfig`) |
 //! | 0x33 input  | 4   | get/set | report interval ms, optical lockout, press and release debounce ms (`crate::input::InputConfig`) |
 //! | 0x30 wheel  | 50  | get     | drains up to 8 wheel encoder events (`crate::wheel_log`) |
 //! | 0x31 wheel config | 4 | get/set | transitions per detent, detents per turn, rest state, invert (`crate::detent::WheelConfig`) |
@@ -88,7 +88,9 @@ pub mod feature {
     pub const EVENTS: u32 = 1 << 10;
     pub const SEPARATE_XY_CPI: u32 = 1 << 11;
     pub const MACROS: u32 = 1 << 12;
-    pub const ALL: u32 = (1 << 13) - 1;
+    /// Sensor report flag bit 3: Y CPI along the screen (protocol 5).
+    pub const SCREEN_Y: u32 = 1 << 13;
+    pub const ALL: u32 = (1 << 14) - 1;
 }
 
 /// Flags in byte 0 of the event report: why it was sent.
