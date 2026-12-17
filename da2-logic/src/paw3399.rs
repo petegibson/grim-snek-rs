@@ -59,6 +59,36 @@ pub mod reg {
     pub const INIT_STATUS: u8 = 0x6C;
     /// Register bank select.
     pub const BANK_SELECT: u8 = 0x7F;
+    /// Performance: bit 7 ([`super::PERFORMANCE_AWAKE`]) keeps the sensor
+    /// out of its rest modes. The stock firmware sets it after power-up.
+    pub const PERFORMANCE: u8 = 0x40;
+}
+
+/// [`reg::PERFORMANCE`] bit: never rest (always run mode), as a corded
+/// mouse wants: no wake-up delay on the first motion after a pause.
+pub const PERFORMANCE_AWAKE: u8 = 0x80;
+
+/// Register byte of the marker pair in a power-up script: `[MARK, n]`
+/// ends the writes before the init-status poll; the `n` pairs after it are
+/// written only if the sensor never reports ready, the rest always, after
+/// the poll. Registers are 7-bit, so it is never a register.
+pub const SCRIPT_MARK: u8 = 0xFF;
+
+/// A power-up script split at its [`SCRIPT_MARK`]: (before the poll,
+/// recovery if not ready, after the poll). Without a marker everything
+/// comes before the poll. `None` if the marker is malformed.
+pub fn split_script(script: &[u8]) -> Option<(&[u8], &[u8], &[u8])> {
+    let Some(i) = script.chunks_exact(2).position(|p| p[0] == SCRIPT_MARK) else {
+        return Some((script, &[], &[]));
+    };
+    let (init, rest) = script.split_at(2 * i);
+    let n = 2 * usize::from(rest[1]);
+    let rest = &rest[2..];
+    if n > rest.len() || rest.chunks_exact(2).any(|p| p[0] == SCRIPT_MARK) {
+        return None;
+    }
+    let (recovery, tail) = rest.split_at(n);
+    Some((init, recovery, tail))
 }
 
 /// Value of [`reg::INIT_STATUS`] that signals "init done".
@@ -84,9 +114,10 @@ pub const T_RESET_PULSE_MS: u32 = 1;
 pub const T_AFTER_RESET_MS: u32 = 50;
 /// Wait after a Power_Up_Reset write before the script (both MIT drivers).
 pub const T_POWER_UP_RESET_MS: u32 = 5;
-/// Wait after the script before the first init-status poll (both MIT
-/// drivers wait 1 ms before polling).
-pub const T_BEFORE_POLL_MS: u32 = 1;
+/// Init-status poll interval (µs): the first poll this long after the
+/// script, then one every interval, on absolute deadlines so the reads'
+/// own time does not stretch it (the sensor expects 1 ms ± 1%).
+pub const T_POLL_US: u32 = 1000;
 
 /// CPI range supported by [`Paw3399::set_cpi`]. PAW3399 is a 20 000 CPI part
 /// (the PAW3399 driver rejects > 20 000; PAW3395 goes to 26 000). Above
@@ -159,7 +190,7 @@ impl MotionBurst {
 /// Result of [`Paw3399::power_up`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct InitReport {
-    /// Number of (register, value) pairs written.
+    /// Number of (register, value) pairs in the script (marker not counted).
     pub pairs: usize,
     /// Whether the init-status register reported ready.
     pub ready: bool,
@@ -169,9 +200,11 @@ pub struct InitReport {
     pub product_id: u8,
 }
 
-/// Converts a CPI value to the 16-bit resolution register value.
+/// Converts a CPI value to the 16-bit resolution register value:
+/// CPI / 50 − 1 (0 = 50 CPI, 399 = 20 000 CPI), as the stock DeathAdder V2
+/// firmware writes it.
 pub fn cpi_to_reg(cpi: u16) -> u16 {
-    cpi.clamp(CPI_MIN, CPI_MAX) / CPI_STEP
+    cpi.clamp(CPI_MIN, CPI_MAX) / CPI_STEP - 1
 }
 
 pub struct Paw3399<SPI, D> {
@@ -233,10 +266,14 @@ impl<SPI: SpiDevice, D: DelayNs> Paw3399<SPI, D> {
     /// Returns [`Error::NoScript`] without touching the sensor if `script` is
     /// empty. A not-ready init status is reported in [`InitReport::ready`],
     /// not as an error, so the caller can decide (and log) what to do.
+    ///
+    /// `now_us` is a free-running microsecond clock (wrapping), for the
+    /// init-status poll's 1 ms cadence.
     pub fn power_up<P: OutputPin>(
         &mut self,
         nreset: &mut P,
         script: &[u8],
+        mut now_us: impl FnMut() -> u32,
     ) -> Result<InitReport, Error<SPI::Error>> {
         if script.is_empty() {
             return Err(Error::NoScript);
@@ -244,6 +281,7 @@ impl<SPI: SpiDevice, D: DelayNs> Paw3399<SPI, D> {
         if !script.len().is_multiple_of(2) {
             return Err(Error::BadScript);
         }
+        let (init, recovery, tail) = split_script(script).ok_or(Error::BadScript)?;
 
         // VERIFY: open-questions #7 — P0_15 as NRESET.
         nreset.set_low().map_err(|_| Error::Pin)?;
@@ -254,7 +292,7 @@ impl<SPI: SpiDevice, D: DelayNs> Paw3399<SPI, D> {
         // Software reset as well: P0_15 may not be NRESET (#7), and the
         // family sequence resets via 0x3A *or* NRESET. Skipped if the script
         // carries its own Power_Up_Reset, so it is never applied twice.
-        let script_resets = script
+        let script_resets = init
             .chunks_exact(2)
             .any(|p| p[0] & 0x7F == reg::POWER_UP_RESET);
         if !script_resets {
@@ -262,27 +300,39 @@ impl<SPI: SpiDevice, D: DelayNs> Paw3399<SPI, D> {
             self.delay.delay_ms(T_POWER_UP_RESET_MS);
         }
 
-        for pair in script.chunks_exact(2) {
+        for pair in init.chunks_exact(2) {
             self.write_reg(pair[0], pair[1])?;
             if pair[0] & 0x7F == reg::POWER_UP_RESET {
                 self.delay.delay_ms(T_POWER_UP_RESET_MS);
             }
         }
 
-        self.delay.delay_ms(T_BEFORE_POLL_MS);
-        // If not ready after 60 polls, the MIT drivers run a 3-write recovery
-        // in a banked register; we do not (it is part of PixArt's power-up
-        // procedure) and only report `ready = false`. See open-questions #15.
+        // What follows the poll (a recovery if never ready, then the
+        // tail) comes from the user's own script, after its marker.
         let mut ready = false;
         let mut polls = 0;
+        let mut due = now_us().wrapping_add(T_POLL_US);
         while polls < INIT_STATUS_POLLS {
+            while (now_us().wrapping_sub(due) as i32) < 0 {}
+            due = due.wrapping_add(T_POLL_US);
             polls += 1;
             if self.read_reg(reg::INIT_STATUS)? == INIT_STATUS_READY {
                 ready = true;
                 break;
             }
-            self.delay.delay_ms(1);
         }
+        if !ready {
+            for pair in recovery.chunks_exact(2) {
+                self.write_reg(pair[0], pair[1])?;
+            }
+        }
+        for pair in tail.chunks_exact(2) {
+            self.write_reg(pair[0], pair[1])?;
+        }
+        // Rest modes off, as the stock firmware does after power-up (the
+        // tail may clear the register).
+        let perf = self.read_reg(reg::PERFORMANCE)?;
+        self.write_reg(reg::PERFORMANCE, perf | PERFORMANCE_AWAKE)?;
 
         for r in reg::MOTION..=reg::DELTA_Y_H {
             self.read_reg(r)?;
@@ -290,7 +340,7 @@ impl<SPI: SpiDevice, D: DelayNs> Paw3399<SPI, D> {
         let product_id = self.read_reg(reg::PRODUCT_ID)?;
 
         Ok(InitReport {
-            pairs: script.len() / 2,
+            pairs: (init.len() + recovery.len() + tail.len()) / 2,
             ready,
             polls,
             product_id,
@@ -330,6 +380,34 @@ mod tests {
 
     fn sensor() -> Paw3399<MockSensor, MockDelay> {
         Paw3399::new(MockSensor::default(), MockDelay::default())
+    }
+
+    /// A clock that advances 1 µs per reading.
+    fn clock() -> impl FnMut() -> u32 {
+        let mut t = 0u32;
+        move || {
+            t = t.wrapping_add(1);
+            t
+        }
+    }
+
+    #[test]
+    fn init_status_polls_on_1_ms_deadlines() {
+        // A clock that moves in 250 µs steps: each wait overshoots its
+        // deadline, but the next deadline is still 1 ms after the last
+        // one, so 60 polls end 60 ms (plus one step) after the script.
+        let mut t = 0u32;
+        let mut s = sensor();
+        let mut end = 0;
+        let r = s
+            .power_up(&mut MockPin::default(), &[0x10, 0x00], || {
+                t += 250;
+                end = t;
+                t
+            })
+            .unwrap();
+        assert_eq!(r.polls, INIT_STATUS_POLLS);
+        assert!((60 * T_POLL_US..=60 * T_POLL_US + 500).contains(&(end - 250)), "{end}");
     }
 
     #[test]
@@ -381,7 +459,7 @@ mod tests {
     fn power_up_without_script_does_nothing() {
         let mut s = sensor();
         let mut pin = MockPin::default();
-        assert_eq!(s.power_up(&mut pin, &[]), Err(Error::NoScript));
+        assert_eq!(s.power_up(&mut pin, &[], clock()), Err(Error::NoScript));
         assert!(s.spi.events.is_empty());
         assert!(pin.events.is_empty());
     }
@@ -390,7 +468,7 @@ mod tests {
     fn power_up_rejects_odd_script() {
         let mut s = sensor();
         assert_eq!(
-            s.power_up(&mut MockPin::default(), &[1, 2, 3]),
+            s.power_up(&mut MockPin::default(), &[1, 2, 3], clock()),
             Err(Error::BadScript)
         );
     }
@@ -405,7 +483,7 @@ mod tests {
         s.spi.regs[reg::PRODUCT_ID as usize] = 0x51;
         let mut pin = MockPin::default();
         let script = [0x7F, 0x05, 0x10, 0x20, 0x7F, 0x00];
-        let r = s.power_up(&mut pin, &script).unwrap();
+        let r = s.power_up(&mut pin, &script, clock()).unwrap();
         assert_eq!(
             r,
             InitReport {
@@ -425,18 +503,63 @@ mod tests {
             SpiEvent::Read(reg::INIT_STATUS),
             SpiEvent::Read(reg::INIT_STATUS),
             SpiEvent::Read(reg::INIT_STATUS),
+            SpiEvent::Read(reg::PERFORMANCE),
+            SpiEvent::Write(reg::PERFORMANCE, PERFORMANCE_AWAKE),
         ];
         expected.extend((0x02..=0x06).map(SpiEvent::Read));
         expected.push(SpiEvent::Read(reg::PRODUCT_ID));
         assert_eq!(s.spi.events, expected);
-        // reset pulse 1 + 50 ms + 5 ms after 0x3A + 1 ms + 2 poll waits
-        assert!(s.delay.total_ns >= 59_000_000);
+        // reset pulse 1 + 50 ms + 5 ms after 0x3A (the poll waits on the
+        // clock, `init_status_polls_on_1_ms_deadlines`)
+        assert!(s.delay.total_ns >= 56_000_000);
+    }
+
+    #[test]
+    fn script_marker_splits_recovery_and_tail_around_the_poll() {
+        let script = [0x10, 0x01, SCRIPT_MARK, 1, 0x20, 0x02, 0x30, 0x03];
+        assert_eq!(
+            split_script(&script),
+            Some((&[0x10, 0x01][..], &[0x20, 0x02][..], &[0x30, 0x03][..]))
+        );
+        assert_eq!(split_script(&[0x10, 0x01]), Some((&[0x10, 0x01][..], &[][..], &[][..])));
+        assert_eq!(split_script(&[SCRIPT_MARK, 2, 0x20, 0x02]), None);
+        assert_eq!(split_script(&[SCRIPT_MARK, 0, SCRIPT_MARK, 0]), None);
+
+        let writes = |s: &Paw3399<MockSensor, MockDelay>| -> Vec<SpiEvent> {
+            s.spi.events.iter().filter(|e| matches!(e, SpiEvent::Write(..))).cloned().collect()
+        };
+        // Ready: the recovery is skipped, the tail written after the poll.
+        let mut s = sensor();
+        s.spi.regs[reg::INIT_STATUS as usize] = INIT_STATUS_READY;
+        let r = s.power_up(&mut MockPin::default(), &script, clock()).unwrap();
+        assert_eq!(r.pairs, 3);
+        assert_eq!(
+            writes(&s),
+            [
+                SpiEvent::Write(reg::POWER_UP_RESET, POWER_UP_RESET_VALUE),
+                SpiEvent::Write(0x10, 0x01),
+                SpiEvent::Write(0x30, 0x03),
+                SpiEvent::Write(reg::PERFORMANCE, PERFORMANCE_AWAKE),
+            ]
+        );
+        let poll = s.spi.events.iter().position(|e| *e == SpiEvent::Read(reg::INIT_STATUS)).unwrap();
+        let tail = s.spi.events.iter().position(|e| *e == SpiEvent::Write(0x30, 0x03)).unwrap();
+        assert!(poll < tail);
+        // Never ready: recovery, then tail.
+        let mut s = sensor();
+        s.power_up(&mut MockPin::default(), &script, clock()).unwrap();
+        assert_eq!(writes(&s)[2..4], [SpiEvent::Write(0x20, 0x02), SpiEvent::Write(0x30, 0x03)]);
+        // A malformed marker is refused before touching the sensor.
+        let mut s = sensor();
+        let r = s.power_up(&mut MockPin::default(), &[SCRIPT_MARK, 5], clock());
+        assert_eq!(r, Err(Error::BadScript));
+        assert!(s.spi.events.is_empty());
     }
 
     #[test]
     fn power_up_reports_not_ready_after_60_polls() {
         let mut s = sensor();
-        let r = s.power_up(&mut MockPin::default(), &[0x10, 0x00]).unwrap();
+        let r = s.power_up(&mut MockPin::default(), &[0x10, 0x00], clock()).unwrap();
         assert!(!r.ready);
         assert_eq!(r.polls, INIT_STATUS_POLLS);
     }
@@ -445,12 +568,13 @@ mod tests {
     fn script_with_own_power_up_reset_is_not_reset_twice() {
         let mut a = sensor();
         a.spi.regs[reg::INIT_STATUS as usize] = INIT_STATUS_READY;
-        a.power_up(&mut MockPin::default(), &[0x10, 0x00]).unwrap();
+        a.power_up(&mut MockPin::default(), &[0x10, 0x00], clock()).unwrap();
         let mut b = sensor();
         b.spi.regs[reg::INIT_STATUS as usize] = INIT_STATUS_READY;
         b.power_up(
             &mut MockPin::default(),
             &[reg::POWER_UP_RESET, 0x5A, 0x10, 0x00],
+            clock(),
         )
         .unwrap();
         let resets = |e: &[SpiEvent]| {
@@ -484,15 +608,15 @@ mod tests {
 
     #[test]
     fn cpi_encoding() {
-        // value = CPI / 50 (both MIT drivers; reading back multiplies by 50)
-        assert_eq!(cpi_to_reg(50), 1);
-        assert_eq!(cpi_to_reg(800), 16);
-        assert_eq!(cpi_to_reg(1600), 32);
-        assert_eq!(cpi_to_reg(6400), 128);
-        assert_eq!(cpi_to_reg(20_000), 400);
-        assert_eq!(cpi_to_reg(0), 1); // clamped to 50 CPI
-        assert_eq!(cpi_to_reg(26_000), 400); // clamped to the PAW3399 maximum
-        assert_eq!(cpi_to_reg(825), 16); // rounds down to a 50 CPI step
+        // value = CPI / 50 - 1 (stock firmware)
+        assert_eq!(cpi_to_reg(50), 0);
+        assert_eq!(cpi_to_reg(800), 15);
+        assert_eq!(cpi_to_reg(1600), 31);
+        assert_eq!(cpi_to_reg(6400), 127);
+        assert_eq!(cpi_to_reg(20_000), 399);
+        assert_eq!(cpi_to_reg(0), 0); // clamped to 50 CPI
+        assert_eq!(cpi_to_reg(26_000), 399); // clamped to the PAW3399 maximum
+        assert_eq!(cpi_to_reg(825), 15); // rounds down to a 50 CPI step
     }
 
     #[test]
@@ -502,9 +626,9 @@ mod tests {
         assert_eq!(
             s.spi.events,
             [
-                SpiEvent::Write(0x48, 16),
+                SpiEvent::Write(0x48, 15),
                 SpiEvent::Write(0x49, 0),
-                SpiEvent::Write(0x4A, 0x90),
+                SpiEvent::Write(0x4A, 0x8F),
                 SpiEvent::Write(0x4B, 0x01),
                 SpiEvent::Write(0x47, 0x01),
             ]
@@ -518,9 +642,9 @@ mod tests {
         assert_eq!(
             s.spi.events,
             [
-                SpiEvent::Write(0x48, 0x80),
+                SpiEvent::Write(0x48, 0x7F),
                 SpiEvent::Write(0x49, 0x00),
-                SpiEvent::Write(0x4A, 0x80),
+                SpiEvent::Write(0x4A, 0x7F),
                 SpiEvent::Write(0x4B, 0x00),
                 SpiEvent::Write(0x47, 0x01),
             ]

@@ -417,12 +417,19 @@ def sensor_init(dev, args):
     data = open(args.file, "rb").read()
     if not data or len(data) % 2 or len(data) > SENSOR_MAX_BYTES:
         sys.exit(f"{args.file}: expected 2..{SENSOR_MAX_BYTES} bytes of (register, value) pairs, got {len(data)}")
-    digest = hashlib.sha256(data).hexdigest()
+    pairs = [data[i:i + 2] for i in range(0, len(data), 2)]
+    mark = next((i for i, p in enumerate(pairs) if p[0] == 0xFF), len(pairs))
+    after = len(pairs) - mark - 1
+    if mark < len(pairs) and (pairs[mark][1] > after or any(p[0] == 0xFF for p in pairs[mark + 1:])):
+        sys.exit(f"{args.file}: malformed after-poll marker")
+    # The known hash covers the writes before the init-status poll.
+    digest = hashlib.sha256(b"".join(pairs[:mark])).hexdigest()
+    what = (f"{mark} register writes" + (f" + {after} after the init-status poll" if after >= 0 and mark < len(pairs)
+                                          else " (no after-poll writes: re-extract with the current extractor)"))
     if digest == KNOWN_SENSOR_SHA256:
-        print(f"{args.file}: {len(data) // 2} register writes (DeathAdder V2 v1.04.01 script)")
+        print(f"{args.file}: {what} (DeathAdder V2 v1.04.01 script)")
     else:
-        print(f"{args.file}: {len(data) // 2} register writes, sha256 {digest} "
-              "(not the known v1.04.01 script; using it anyway)")
+        print(f"{args.file}: {what}, sha256 {digest} (not the known v1.04.01 script; using it anyway)")
     stored, _ = sensor_status(dev)
     if stored == (len(data) // 2, zlib.crc32(data)) and not args.force:
         print("already stored")

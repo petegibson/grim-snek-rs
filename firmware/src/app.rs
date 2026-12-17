@@ -70,7 +70,7 @@ fn start_sensor<S: SpiDevice, D: DelayNs, P: OutputPin>(
     script: &[u8],
 ) -> (u8, bool) {
     watchdog::feed();
-    match sensor.power_up(nreset, script) {
+    match sensor.power_up(nreset, script, timer::now_us) {
         Ok(r) => {
             defmt::info!(
                 "sensor init: {} pairs, ready={} after {} polls, product id {=u8:#04x}",

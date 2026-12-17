@@ -28,13 +28,21 @@ generous (e.g. 20 µs) and tighten later.
 
 ## Power-up sequence (stock behaviour)
 
+Followed from the stock firmware's own power-up function (disassembly of the
+user's backup), which the driver (`paw3399::Paw3399::power_up`) mirrors:
+
 1. Drive NCS high; pulse P0_15 low then high (probable sensor reset) and wait
-   (PAW3395: ≥ 50 ms after power before init).
+   50 ms; Power_Up_Reset `0x3A = 0x5A`, wait 5 ms.
 2. Apply the **power-up register script** (below) as a sequence of writes.
-3. Poll the sensor's init-status register until ready (stock firmware polls register
-   `0x6C`; PAW3395 datasheet describes this check — follow it).
-4. Read registers `0x02`, `0x03`, `0x04`, `0x05`, `0x06` once to clear motion.
-5. Apply run-time settings (resolution/DPI, lift-off, etc.).
+3. Poll the init-status register `0x6C` for `0x80`: 1 ms after the script,
+   then every 1 ms (on absolute deadlines: the sensor wants 1 ms ± 1%), up
+   to 60 times.
+4. If it never became ready, the script's *recovery* writes; then, always,
+   its *tail* writes (both after the script's marker, below).
+5. Set bit 7 (AWAKE: no rest modes) of Performance `0x40`, as the stock
+   firmware does (the tail clears the register).
+6. Read registers `0x02`, `0x03`, `0x04`, `0x05`, `0x06` once to clear motion.
+7. Apply run-time settings (resolution/DPI).
 
 ## Power-up register script (not in repo)
 
@@ -54,8 +62,17 @@ firmware code. Stock firmware v1.04.01
 gives 94 pairs (188 bytes), sha256
 `74bba7638171c468b8f69fee478686bc0c87d5942a114b394a481c624b0983ce`.
 
-Format: `N` pairs of bytes `(register, value)`; apply in order as SPI writes.
-It contains its own bank switches (`0x7F`) and ends back in bank 0.
+Format: pairs of bytes `(register, value)`; apply in order as SPI writes.
+It contains its own bank switches (`0x7F`). The extractor also finds the
+writes the stock firmware makes after its init-status poll and appends them
+after a marker pair `[0xFF, n]` (registers are 7-bit, so `0xFF` is never
+one): the `n` pairs after the marker are the recovery, written only if the
+sensor never reported ready, the rest the tail, always written after the
+poll. A script without the marker (from an older extractor) is written
+entirely before the poll, as before; re-extract and `just sensor-init` to
+get the tail. v1.04.01 gives 94 pairs before the poll and 3 + 4 after
+(204 bytes with the marker). Firmware older than this format would write the
+marker as a register: do not store a marked script on it.
 
 Storage: the 256-byte flash page at `0x3DF00`, just below the settings ring
 (`grim_boot` has the flash layout; format in `da2_logic::sensor_page`): magic
@@ -115,25 +132,25 @@ Sources:
 | Read/write framing | addr\|0x80 + data / addr&0x7F, tSRAD, data | DS3395, AIALRA, KIRL — confirmed |
 | tSWW / tSWR | 20 µs used (DS 5 µs) | DS3395 (PMW3360: 180 µs, older part) — confirmed, generous |
 | tSRW / tSRR, tSRAD | 20 µs used (DS 2 µs) | DS3395 — confirmed, generous |
-| tNCS-SCLK / tSCLK-NCS | 200 ns used (DS 120 ns) | DS3395, DS3360 — confirmed |
+| tNCS-SCLK | 200 ns used (DS 120 ns) | DS3395, DS3360 — confirmed |
+| tSCLK-NCS | 1 µs used: 1 µs after a write's last clock, 120 ns after a read's | PAW3399 timing (was 200 ns, which the 1 µs-granular delay rounded up to ≥ 1 µs anyway) |
 | tBEXIT | 1 µs used (DS 500 ns) | DS3395, DS3360 — confirmed |
 | Reset | NRESET low 1 ms, then 50 ms | AIALRA (1 ms / 50 ms); DS3360 ≥100 ns; tMOT-RST 50 ms — confirmed (pin assignment P0_15 still open-questions #7) |
 | Power_Up_Reset | 0x3A = 0x5A, then 5 ms; driver issues it unless the script already contains a 0x3A write | DS3360 §7 (0x3A/0x5A or NRESET), AIALRA + KIRL (5 ms) — confirmed |
-| Wait before init-status poll | 1 ms | AIALRA, KIRL — confirmed |
-| Init status | reg 0x6C, ready = 0x80, ≤ 60 polls 1 ms apart | sensor.md (stock polls 0x6C), AIALRA, KIRL — confirmed |
-| Not-ready recovery | not implemented (both drivers do a 3-write banked fix-up) | — open-questions #15 |
+| Init status | reg 0x6C, ready = 0x80, ≤ 60 polls on 1 ms deadlines, the first 1 ms after the script | stock firmware, AIALRA, KIRL — confirmed |
+| Not-ready recovery and tail | from the user's script, after its marker (above) | stock firmware's power-up function (3 + 4 writes) |
+| Performance | 0x40 bit 7 AWAKE (rest modes off), set after the tail | stock firmware (read-modify-write after power-up) |
 | Clear motion after init | read 0x02..0x06 once | DS3360 §7, AIALRA, KIRL — confirmed |
 | Motion_Burst | reg 0x16, no pre-write; tSRAD then read; 6 of 12 bytes read | AIALRA, KIRL (DS3360's "write Motion_Burst first" step is PMW336x-only) — confirmed |
 | Burst layout | Motion, Observation, ΔX_L, ΔX_H, ΔY_L, ΔY_H, SQUAL, RawSum, RawMax, RawMin, Shutter_U, Shutter_L | DS3360, AIALRA — confirmed |
 | Motion bits | bit 7 MOT, bit 3 Lift_Stat, bits 1:0 OP_Mode | DS3360, AIALRA — confirmed for PAW3399 |
-| Resolution | 0x48/0x49 X lo/hi, 0x4A/0x4B Y lo/hi, value = CPI/50, latch 0x47 = 0x01 | AIALRA + KIRL agree (no PixArt doc). **Verified on hardware:** the Y registers set Y on their own (Y 400 vs X 1600 visibly slows vertical motion); exact CPI accuracy not yet measured (`da2ctl.py motion`) |
-| RES_Mod | MOTION_CTRL 0x5C bit 1: 0 = X value used for both axes | AIALRA, KIRL — likely; irrelevant since we write X and Y |
+| Resolution | 0x48/0x49 X lo/hi, 0x4A/0x4B Y lo/hi, value = CPI/50 − 1 (0 = 50 CPI), latch 0x47 = 0x01 | Register addresses: AIALRA + KIRL agree. The −1 is what the stock firmware writes (disassembly of the user's own backup); the MIT drivers' CPI/50 runs 50 CPI fast. **Verified on hardware:** the Y registers set Y on their own (Y 400 vs X 1600 visibly slows vertical motion); exact CPI accuracy not yet measured (`da2ctl.py motion`) |
+| RES_Mod | MOTION_CTRL 0x5C bit 1: 0 = X value used for both axes; the power-up script does not write 0x5C, and separate X/Y works on hardware | AIALRA, KIRL — likely; we write X and Y either way |
 | CPI range | 50..20 000 (PAW3399) | AIALRA range check — likely |
 | Ripple control | 0x5A bit 7, enabled ≥ 9000 CPI by AIALRA | not implemented (stages ≤ 6400) |
 | Lift cut-off | bank 0x0C reg 0x4E bits (1/2/3 mm) per AIALRA | not implemented; script default kept |
 | Shutdown | 0x3B = 0xB6; wake needs reset + full init | DS3360, AIALRA, DS3395 note — confirmed; driver method only, unused |
 | Product ID | reg 0x00: 0x4F on the test mouse [verified, diagnostics report]; checked twice a second to detect a sensor that reset | DS3360, AIALRA — confirmed address |
 
-Note the stock-derived script may already contain the "tail" writes that the
-open drivers perform after the init-status poll; the driver replays the script
-first and polls afterwards (as `sensor.md` describes the stock firmware).
+The stock power-up writes are PixArt/Razer data and stay out of the repo;
+the user's own backup supplies them (`just backup`, `just sensor-init`).

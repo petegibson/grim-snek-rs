@@ -35,7 +35,8 @@ RAM = [(0x0400_0000, 0x0400_8000), (0x2000_0000, 0x2001_8000)]  # SRAMX, SRAM0+1
 
 
 def check(img):
-    """Return (problems, notes, is_grim_snek, pairs or None)."""
+    """Return (problems, notes, is_grim_snek, script or None); script is
+    (init pairs, script bytes, number of after-poll writes)."""
     problems, notes = [], []
     if len(img) < FLASH_LEN:
         problems.append("only %d bytes: expected at least %d (256 KiB)" % (len(img), FLASH_LEN))
@@ -67,7 +68,7 @@ def check(img):
         notes.append("this is Grim Snek, not the stock firmware")
     else:
         try:
-            pairs = extract_sensor_init.find_init_script(flash)
+            blob, pairs, recovery, tail = extract_sensor_init.build_script(flash)
         except ValueError as e:
             problems.append("sensor power-up script not found (%s)" % e)
         else:
@@ -76,6 +77,10 @@ def check(img):
                 pairs = None
             elif not any(reg == 0x7F for reg, _ in pairs):
                 notes.append("sensor script never selects a register bank (unusual)")
+            if pairs is not None and not (recovery or tail):
+                notes.append("writes after the init-status poll not found (the script still works)")
+            if pairs is not None:
+                pairs = (pairs, blob, len(recovery) + len(tail))
     return problems, notes, grim, pairs
 
 
@@ -96,9 +101,9 @@ def main():
         return 2
     if len(sys.argv) == 3:
         with open(sys.argv[2], "wb") as f:
-            f.write(bytes(x for p in pairs for x in p))
+            f.write(pairs[1])
     print("%s: looks like a complete stock image (vectors, checksum, CRP off, "
-          "sensor script with %d register writes)" % (sys.argv[1], len(pairs)))
+          "sensor script with %d register writes + %d after the poll)" % (sys.argv[1], len(pairs[0]), pairs[2]))
     return 0
 
 

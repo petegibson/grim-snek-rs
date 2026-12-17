@@ -190,8 +190,9 @@ impl<BUS: SpiBus<u8>, CS: OutputPin, D: DelayNs> SpiDevice<u8> for CsDevice<BUS,
             }
         }
         let _ = self.bus.flush();
-        // tSCLK-NCS >= 120 ns
-        self.delay.delay_ns(200);
+        // tSCLK-NCS: >= 1 µs after a write's last clock (120 ns for reads);
+        // the longer for both.
+        self.delay.delay_ns(1000);
         self.cs.set_high().map_err(|_| CsError::Cs)?;
         res
     }
